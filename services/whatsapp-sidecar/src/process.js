@@ -12,8 +12,13 @@ function firstMediaId(entry) {
   return null;
 }
 
-function toRecord(message, { direction, origin }) {
-  const waId = message.from ?? null;
+function toRecord(message, { direction, origin, businessNumber = null }) {
+  // Peer (conversation id) is the OTHER side of the 1:1 chat: for outbound
+  // messages that is message.to; for inbound, message.from. History payloads
+  // may omit `to`, so fall back to the business number derivation.
+  const waId = direction === 'out'
+    ? (message.to ?? (businessNumber && message.from === businessNumber ? 'unknown' : message.from))
+    : (message.from ?? 'unknown');
   return {
     messageId: message.id ?? null,
     waId,
@@ -23,7 +28,6 @@ function toRecord(message, { direction, origin }) {
     type: message.type ?? null,
     text: message.text?.body ?? null,
     mediaId: firstMediaId(message),
-    // 1:1 conversations are identified by the peer's wa_id.
     conversationId: waId,
     status: 'received',
   };
@@ -51,6 +55,19 @@ export function processWebhookPayload(payload, store) {
           store.applyStatus(status.id, status.status);
           saved += 1;
         }
+      }
+      // d) history sync (one-time snapshot accepted during Coexistence
+      // onboarding): derive direction per message from the payload's
+      // metadata side — messages FROM the business number are out/app,
+      // messages from customers are in/customer.
+      const businessNumber = value.metadata?.display_phone_number ?? null;
+      for (const message of Array.isArray(value.history) ? value.history : []) {
+        const isBusiness = businessNumber && message.from === businessNumber;
+        const record = toRecord(message, isBusiness
+          ? { direction: 'out', origin: 'app', businessNumber }
+          : { direction: 'in', origin: 'customer', businessNumber });
+        store.saveMessage(record);
+        saved += 1;
       }
       // History sync and other unknown fields: tolerated, ignored.
     }
