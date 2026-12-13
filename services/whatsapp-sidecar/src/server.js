@@ -2,34 +2,21 @@ import { createServer } from 'node:http';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { z } from 'zod';
 
-import { loadConfig, configIsUsable } from './config.js';
-import { createWhatsAppClient } from './whatsapp-client.js';
+import { loadConfig } from './config.js';
 import { handleWebhookVerification, verifyWebhookSignature, webhookPath } from './webhook.js';
 import { openStore } from './store.js';
 import { processWebhookPayload } from './process.js';
 
 const port = Number(process.env.PORT ?? 3000);
 
-function result(value) {
-  return { content: [{ type: 'text', text: JSON.stringify(value) }] };
-}
-
-function failure(toolName, error) {
-  // Mirror laia-imap-sidecar: generic envelope outward, constructor-only error class in logs.
-  console.error(JSON.stringify({ event: 'whatsapp_tool_failure', tool: toolName, error: error?.constructor?.name ?? 'Error' }));
-  return {
-    content: [{ type: 'text', text: `WhatsApp send is unavailable (${toolName}).` }],
-    isError: true,
-  };
-}
-
 // Stateless pattern (SDK-documented): one McpServer + one transport per request.
 // Config and client are loaded once at startup and shared.
 const config = await loadConfig();
-const client = createWhatsAppClient({ config });
-const configUsable = configIsUsable(config);
+
+// Receive-only sidecar (spec S11): no send tool, no egress to
+// graph.facebook.com. The MCP surface stays registered (initialize works)
+// with an empty tools/list; the store is the listening record.
 
 // Message store (spec S10): keeps saving webhook events even when no agent
 // is connected. DB path is volume-backed; if it cannot open, webhook events
@@ -42,16 +29,8 @@ try {
 }
 
 function createSession() {
-  const server = new McpServer({ name: 'whatsapp-sidecar', version: '0.1.0' });
-  server.registerTool('whatsapp_send_text', {
-    description: 'Send one outbound text message over the WhatsApp Cloud API to an E.164 recipient (digits only). Bounded to 4096 chars; preview_url disabled. Incoming messages are not supported yet.',
-    inputSchema: z.object({
-      to: z.string().regex(/^\d{8,20}$/),
-      text: z.string().min(1).max(4096),
-    }),
-  }, async (input) => {
-    try { return result(await client.sendText(input)); } catch (error) { return failure('whatsapp_send_text', error); }
-  });
+  const server = new McpServer({ name: 'whatsapp-sidecar', version: '0.2.0' });
+  // Receive-only: no tools registered (spec S11).
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   server.connect(transport);
   return { server, transport };
@@ -64,7 +43,8 @@ async function handleMcpRequest(req, res, body) {
     res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'unsupported media type' }, id: body?.id ?? null }));
     return;
   }
-  if (body && typeof body === 'object' && 'method' in body && body.method === 'tools/list' && !configUsable) {
+  if (body && typeof body === 'object' && 'method' in body && body.method === 'tools/list') {
+    // Receive-only: always empty, with or without credentials (spec S11).
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [] } }));
     return;
@@ -133,5 +113,5 @@ const httpServer = createServer(async (req, res) => {
 });
 
 httpServer.listen(port, '0.0.0.0', () => {
-  console.log(JSON.stringify({ event: 'listening', port, configUsable }));
+  console.log(JSON.stringify({ event: 'listening', port, mode: 'receive-only' }));
 });

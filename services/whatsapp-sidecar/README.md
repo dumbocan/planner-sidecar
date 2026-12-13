@@ -1,21 +1,24 @@
-# WhatsApp Cloud API Sidecar
+# WhatsApp Cloud API Sidecar (receive-only)
 
-Local MCP sidecar that exposes WhatsApp Cloud API tools to OpenClaw **and**
-receives Meta webhooks (Coexistence mode). Outbound `text` messages plus a
-webhook receiver that persists inbound messages, app echoes and delivery
-statuses to SQLite — even when no agent is connected.
+Local MCP sidecar that **listens** to the WhatsApp Cloud API (Coexistence
+mode) and stores what happens, without ever sending. It receives Meta
+webhooks, persists inbound messages, app echoes and delivery statuses to
+SQLite — even when no agent is connected — and exposes nothing but that
+record to the agent (empty tools/list).
+
+Send capability was removed on purpose (user decision 2026-12-13): the
+sidecar "escucha lo que me piden y escucha lo que yo respondo" only. The
+previous send implementation lives in git history (commit 02b5632d) and can
+be re-added as a small change if the user ever asks.
 
 ## Quick Path
 
-1. Provision `whatsapp-secrets/` (mode `600`, owner `jmon`):
-   - `token` — permanent access token (System User Token)
-   - `phone-number-id` — the number's Phone Number ID
+1. Provision `whatsapp-secrets/` (mode `600`, owner `jmon`), only these two:
    - `app-secret` — App Secret (webhook signature verification)
    - `verify-token` — any random string you choose (webhook verification)
 2. `docker compose -f docker-compose2.yml build whatsapp-sidecar`.
 3. `docker compose -f docker-compose2.yml up -d whatsapp-sidecar`.
-4. Probe: `docker run --rm --network openclaw_whatsapp-mcp-internal -v probe.mjs:/probe.mjs:ro node:24-bookworm-slim node /probe.mjs`
-   (or from the gateway once it is attached to `whatsapp-mcp-internal`).
+4. Probe: `curl http://127.0.0.1:18792/healthz` → `ok`.
 
 ## Coexistence — MANDATORY setup, never Full Migration
 
@@ -36,26 +39,38 @@ statuses to SQLite — even when no agent is connected.
    de nuevo sin desconectar y reconectar): **SÍ** a compartir contactos e
    historial (hasta 6 meses de chats 1 a 1, medios de los últimos 14 días;
    los grupos NO se sincronizan).
-5. Guardar: `APP_ID`, `APP_SECRET`, `WHATSAPP_TOKEN` (permanente),
-   `PHONE_NUMBER_ID`, `WABA_ID`, `BUSINESS_ID`.
+5. Guardar: `APP_SECRET` (y, si algún día se re-agrega el envío, también
+   token permanente y phone number id — ver git 02b5632d).
 6. **No desconectar la app: abrirla al menos una vez cada 14 días** o Meta
    desconecta Coexistence.
 
 En Coexistence el mismo número funciona a la vez en la app del móvil y en la
-API: lo enviado por API aparece en la app, y lo enviado desde la app llega al
-sidecar como echo (`smb_message_echoes`, guardado como dirección `out`,
-origen `app`).
+API: lo enviado desde la app llega al sidecar como echo
+(`smb_message_echoes`, guardado como dirección `out`, origen `app`), y lo
+que escriben clientes entra como mensaje (`in/customer`).
 
 ## Webhook setup (in Meta App dashboard)
 
-WhatsApp → Configuration → **Callback URL** (public HTTPS) + **Verify
-Token**; subscribe to fields **messages**, **smb_message_echoes** and
-**statuses**.
+WhatsApp → Configuration → **Callback URL** + **Verify Token**; subscribe to
+fields **messages**, **smb_message_echoes** and **statuses**.
 
-The public URL is not provisioned yet: the sidecar publishes only
-`127.0.0.1:18792` (webhook + MCP reachable from the host). A host-side
-reverse proxy or tunnel forwards public HTTPS traffic to it. Until then,
-test locally with the curl recipes below.
+### Ingress: Tailscale Funnel (decided, pending Meta step)
+
+The sidecar publishes `127.0.0.1:18792` (host only). The public HTTPS URL
+comes from **Tailscale Funnel** (user has Tailscale; no Cloudflare, no
+extra domain):
+
+```bash
+# On this machine, once Meta onboarding reaches the webhook step:
+tailscale serve --bg --https=443 http://127.0.0.1:18792
+# or, for fully public funnel:
+tailscale funnel 443/tcp --bg http://127.0.0.1:18792
+```
+
+The Meta callback URL is then
+`https://<machine-name>.<tailnet-domain>.ts.net/webhook` with the
+verify-token from `whatsapp-secrets/verify-token`. The HMAC signature check
+stays the only gate.
 
 ## Local curl test recipes
 
@@ -82,16 +97,15 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "http://127.0.0.1:18792/webhook
 
 | Allowed | Forbidden |
 |---------|-----------|
-| Outbound `text` messages via `graph.facebook.com/<api-version>/<phone-number-id>/messages` (HTTPS) | Media, templates, interactive messages (not yet) |
-| E.164 digits-only recipients, 1..4096 chars body, `preview_url: false` | Logging tokens, recipients, message bodies, API error bodies |
-| Secrets read at boot from `/run/secrets/whatsapp-sidecar/{token,phone-number-id,app-secret,verify-token}` (mode `600`, read-only) | Credentials in `.env`, compose, state, workspace, gateway, or Engram |
-| Webhook GET challenge (exact verify token) + POST HMAC-SHA256 signature check; unsigned/tampered → 401 | Any secret-echoing error message |
+| Receiving webhook events and storing them (in/customer, out/app, statuses) | **Any outbound message** — no send tool, no egress network |
+| Webhook GET challenge (exact verify token) + POST HMAC-SHA256 signature check; unsigned/tampered → 401 | Logging tokens, recipients, message bodies, API error bodies |
+| Secrets read at boot from `/run/secrets/whatsapp-sidecar/{app-secret,verify-token}` (mode `600`, read-only) | Credentials in `.env`, compose, state, workspace, gateway, or Engram |
 
-Without usable secrets the server boots (`healthz` 200), answers `tools/list`
-with an empty list, and any `tools/call` returns the generic failure envelope
-`WhatsApp send is unavailable (whatsapp_send_text).` — fail-closed, never a
-crash, never a leaked reason. Webhook endpoints are fail-closed too: no
-configured verify token → GET 403; no configured app secret → POST 401.
+Without the two configured secrets the server boots (`healthz` 200), answers
+an empty `tools/list`, and webhook endpoints stay fail-closed: no configured
+verify token → GET 403; no configured app secret → POST 401. The MCP
+surface is always registered (initialize works) so the gateway keeps the
+connection green.
 
 ## Runtime Architecture
 
@@ -100,25 +114,25 @@ configured verify token → GET 403; no configured app secret → POST 401.
 | Compose service | `whatsapp-sidecar` (image `whatsapp-sidecar:local`) |
 | Build context | `./services/whatsapp-sidecar` |
 | User | `1000:1000`, `read_only`, `cap_drop: ALL`, `no-new-privileges` |
-| Networks | `whatsapp-mcp-internal` (`internal: true`) + `whatsapp-egress` |
-| Ports | `127.0.0.1:18792:3000` (host only). Public webhook URL pending ingress decision |
+| Networks | `whatsapp-mcp-internal` (`internal: true`) only — **no egress** |
+| Ports | `127.0.0.1:18792:3000` (host only); public URL via Tailscale Funnel (see above) |
 | Health | `GET /healthz` → `200 ok` (compose healthcheck) |
 | Webhook | `GET /webhook` (challenge), `POST /webhook` (signed events) |
 | Persistence | SQLite (`node:sqlite`, WAL) at `./whatsapp-state/whatsapp.db`; messages keyed by `message_id`, statuses updated in place |
 | Mounts | `./whatsapp-secrets:/run/secrets/whatsapp-sidecar:ro`, `./whatsapp-state:/var/lib/whatsapp` |
-| Env | `PORT` (3000), `WHATSAPP_API_VERSION` (default `v21.0`) |
+| Env | `PORT` (3000) |
 
 ## Tools
 
-- `whatsapp_send_text({ to, text })` → `{ to, messageId, status: "sent" }`.
-  One outbound text per call. Transport errors surface as controlled MCP error
-  envelopes; the API error class (HTTP status + error code/type) is returned,
-  never the raw response body.
+- **None** — receive-only by design. The MCP server initializes (version
+  0.2.0) and answers `tools/list` with an empty list; the agent reads the
+  SQLite record (future read/query surface) rather than calling send tools.
 
 ## Notes
 
 - MCP transport: StreamableHTTP, stateless (one server + transport per request).
 - Webhook processing answers `200 EVENT_RECEIVED` first and processes the
-  payload asynchronously; history-sync payloads are tolerated and ignored.
+  payload asynchronously; history-sync payloads are tolerated and ignored
+  (the one-time history sync snapshot is NOT stored — see Log L10 follow-up).
 - Read/query API over the stored messages (conversations, search) is a
-  future surface, not built yet. Templates/media sending likewise.
+  future surface, not built yet.

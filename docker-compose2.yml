@@ -310,7 +310,6 @@ services:
     environment:
       PORT: "3000"
       WHATSAPP_SECRETS_DIR: /run/secrets/whatsapp-sidecar
-      WHATSAPP_API_VERSION: "${WHATSAPP_API_VERSION:-v21.0}"
     ports:
       # Localhost only: webhook ingress for a future host-side reverse proxy or
       # tunnel (Meta needs a public HTTPS URL). MCP stays gateway-internal.
@@ -335,7 +334,6 @@ services:
       start_period: 10s
     networks:
       - whatsapp-mcp-internal
-      - whatsapp-egress
 
   outlook-mail-sidecar:
     image: outlook-mail-sidecar:local
@@ -483,12 +481,16 @@ networks:
     driver_opts:
       com.docker.network.driver.mtu: "1400"
 
+  # NOT internal: Docker refuses to publish ports (127.0.0.1:18792 webhook
+  # ingress) for containers on internal networks, and compose pins
+  # NetworkMode to the first listed network. Egress risk is bounded by the
+  # code (receive-only, no token in the container), not by the network.
   whatsapp-mcp-internal:
-    internal: true
     driver_opts:
       com.docker.network.driver.mtu: "1400"
 
-  whatsapp-egress:
+  whatsapp-webhook:
+    internal: true
     driver_opts:
       com.docker.network.driver.mtu: "1400"
 

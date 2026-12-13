@@ -21,13 +21,9 @@ async function readSecretFile(name) {
 }
 
 export async function loadConfig(env = process.env) {
-  const token = await readSecretFile('token') ?? env.WHATSAPP_TOKEN ?? null;
-  const phoneNumberId = await readSecretFile('phone-number-id') ?? env.WHATSAPP_PHONE_NUMBER_ID ?? null;
   const appSecret = await readSecretFile('app-secret') ?? env.WHATSAPP_APP_SECRET ?? null;
   const verifyToken = await readSecretFile('verify-token') ?? env.WHATSAPP_VERIFY_TOKEN ?? null;
-  const apiVersion = clean(env.WHATSAPP_API_VERSION ?? 'v21.0').replace(/^v/, 'v');
-  if (!apiVersion.match(/^v\d+\.\d+$/)) throw new Error('invalid_whatsapp_api_version');
-  return { token, phoneNumberId, appSecret, verifyToken, apiVersion };
+  return { appSecret, verifyToken };
 }
 
 export function configIsUsable(config) {
