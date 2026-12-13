@@ -104,6 +104,7 @@ services:
       - planner-mcp-internal
       - outlook-mcp-internal
       - calendar-mcp-internal
+      - whatsapp-mcp-internal
 
   openclaw-cli:
     <<: *openclaw-gentle-ai
@@ -295,6 +296,47 @@ services:
       - calendar-mcp-internal
       - calendar-egress
 
+  whatsapp-sidecar:
+    image: whatsapp-sidecar:local
+    build:
+      context: ./services/whatsapp-sidecar
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      - "./whatsapp-secrets:/run/secrets/whatsapp-sidecar:ro"
+      - "./whatsapp-state:/var/lib/whatsapp"
+    environment:
+      PORT: "3000"
+      WHATSAPP_SECRETS_DIR: /run/secrets/whatsapp-sidecar
+      WHATSAPP_API_VERSION: "${WHATSAPP_API_VERSION:-v21.0}"
+    ports:
+      # Localhost only: webhook ingress for a future host-side reverse proxy or
+      # tunnel (Meta needs a public HTTPS URL). MCP stays gateway-internal.
+      - "127.0.0.1:18792:3000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - whatsapp-mcp-internal
+      - whatsapp-egress
+
   outlook-mail-sidecar:
     image: outlook-mail-sidecar:local
     build:
@@ -438,6 +480,15 @@ networks:
       com.docker.network.driver.mtu: "1400"
 
   outlook-egress:
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"
+
+  whatsapp-mcp-internal:
+    internal: true
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"
+
+  whatsapp-egress:
     driver_opts:
       com.docker.network.driver.mtu: "1400"
 
