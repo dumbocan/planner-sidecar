@@ -230,6 +230,11 @@ USER.md
 /local/
 /client_secret_*.json
 package-lock.json
+# These standalone images build with npm ci and need their exact lockfiles.
+!services/google-read-sidecar/package-lock.json
+!services/laia-imap-sidecar/package-lock.json
+!services/m365-calendar-sidecar/package-lock.json
+!services/whatsapp-sidecar/package-lock.json
 !.github/release/clawhub-cli/package-lock.json
 !src/commands/copilot-sdk-install-manifest/package-lock.json
 .claude/
@@ -321,3 +326,4 @@ state/openclaw.json
 
 # Internal ODD task notes: never commit (public repository).
 odd/
+
