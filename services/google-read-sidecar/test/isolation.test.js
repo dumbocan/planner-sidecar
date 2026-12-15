@@ -23,7 +23,7 @@ test("the sidecar is not published on a host port and is filtered to read tools"
 	const compose = await readFile(composePath, "utf8");
 	const sidecar = compose
 		.split("  google-read-sidecar:")[1]
-		.split("\nnetworks:")[0];
+		.split(/\n(?=\S| {2}\S)/)[0];
 	assert.equal(sidecar.includes("ports:"), false);
 	assert.match(sidecar, /google-mcp-internal/);
 	assert.match(sidecar, /google-egress/);

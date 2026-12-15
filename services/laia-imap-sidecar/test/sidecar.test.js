@@ -142,7 +142,7 @@ test("Compose isolates file credentials and avoids a published port", async () =
 	const compose = await readFile(composePath, "utf8");
 	const sidecar = compose
 		.split("  laia-imap-sidecar:")[1]
-		.split("\nnetworks:")[0];
+		.split(/\n(?=\S| {2}\S)/)[0];
 	assert.match(sidecar, /\.\/imap-secrets:\/run\/secrets\/imap-read-only:ro/);
 	assert.match(sidecar, /\.\/imap-state:\/var\/lib\/laia-imap/);
 	assert.equal(sidecar.includes("ports:"), false);
