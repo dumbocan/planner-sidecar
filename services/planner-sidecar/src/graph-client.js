@@ -80,8 +80,7 @@ export function createGraphClient({
       if (shouldRetry(response.status) && attempt < 2) {
         continue;
       }
-      const errorText = response.status === 400 ? ` (body: ${(await response.clone().text().catch(() => '')).substring(0, 200)})` : '';
-      console.error(JSON.stringify({ event: 'graph_request_failed', method, url, status: response.status, text: errorText }));
+      console.error(JSON.stringify({ event: 'graph_request_failed', method, url, status: response.status }));
       throw new GraphError(`Graph request failed with ${response.status}`, {
         status: response.status,
         url,

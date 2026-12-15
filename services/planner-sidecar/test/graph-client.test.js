@@ -165,10 +165,12 @@ test('deleteBucket throws GraphError when bucket has no etag', async () => {
   );
 });
 
-test('4xx GraphError keeps body text out of the message', async () => {
+test('4xx GraphError keeps provider body text out of the message and logs', async (t) => {
+  const body = 'secret body must not leak';
+  const log = t.mock.method(console, 'error', () => {});
   const client = createGraphClient({
     getAccessToken: async () => 'token-a',
-    fetchImpl: async () => makeResponse(400, 'secret body must not leak'),
+    fetchImpl: async () => new Response(body, { status: 400 }),
   });
 
   await assert.rejects(
@@ -176,8 +178,10 @@ test('4xx GraphError keeps body text out of the message', async () => {
     (error) => {
       assert.ok(error instanceof GraphError);
       assert.equal(error.status, 400);
-      assert.equal(error.message.includes('secret body must not leak'), false);
+      assert.equal(error.message.includes(body), false);
       return true;
     },
   );
+  assert.equal(log.mock.callCount(), 1);
+  assert.doesNotMatch(JSON.stringify(log.mock.calls[0].arguments), /secret body must not leak/);
 });
