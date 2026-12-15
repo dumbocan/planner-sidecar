@@ -19,7 +19,7 @@ test('store persists inbound message, echo and status update', () => {
   }, store);
   processWebhookPayload({
     object: 'whatsapp_business_account',
-    entry: [{ changes: [{ value: { smb_message_echoes: [{ from: '34612345678', id: 'wamid.echo1', timestamp: '1234567891', type: 'text', text: { body: 'Yo contesto desde la app' } }] } }] }],
+    entry: [{ changes: [{ field: 'smb_message_echoes', value: { message_echoes: [{ from: '15550783881', to: '34612345678', id: 'wamid.echo1', timestamp: '1234567891', type: 'text', text: { body: 'Yo contesto desde la app' } }] } }] }],
   }, store);
 
   const rows = store.db.prepare('SELECT * FROM messages ORDER BY message_id').all();
@@ -32,6 +32,8 @@ test('store persists inbound message, echo and status update', () => {
   const echo = rows.find((r) => r.message_id === 'wamid.echo1');
   assert.equal(echo.direction, 'out');
   assert.equal(echo.origin, 'app');
+  assert.equal(echo.conversation_id, '34612345678');
+  assert.equal(echo.text, 'Yo contesto desde la app');
 
   processWebhookPayload({
     object: 'whatsapp_business_account',

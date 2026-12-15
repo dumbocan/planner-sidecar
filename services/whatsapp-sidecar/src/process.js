@@ -12,13 +12,9 @@ function firstMediaId(entry) {
   return null;
 }
 
-function toRecord(message, { direction, origin, businessNumber = null }) {
-  // Peer (conversation id) is the OTHER side of the 1:1 chat: for outbound
-  // messages that is message.to; for inbound, message.from. History payloads
-  // may omit `to`, so fall back to the business number derivation.
-  const waId = direction === 'out'
-    ? (message.to ?? (businessNumber && message.from === businessNumber ? 'unknown' : message.from))
-    : (message.from ?? 'unknown');
+function toRecord(message, { direction, origin, threadId }) {
+  // History may omit "to"; the thread still identifies the other party.
+  const waId = (direction === 'out' ? message.to ?? threadId : message.from) ?? 'unknown';
   return {
     messageId: message.id ?? null,
     waId,
@@ -45,7 +41,7 @@ export function processWebhookPayload(payload, store) {
         saved += 1;
       }
       // b) echoes of messages the human sends from the WhatsApp Business app
-      for (const echo of value.smb_message_echoes ?? []) {
+      for (const echo of value.message_echoes ?? []) {
         store.saveMessage(toRecord(echo, { direction: 'out', origin: 'app' }));
         saved += 1;
       }
@@ -61,15 +57,18 @@ export function processWebhookPayload(payload, store) {
       // metadata side — messages FROM the business number are out/app,
       // messages from customers are in/customer.
       const businessNumber = value.metadata?.display_phone_number ?? null;
-      for (const message of Array.isArray(value.history) ? value.history : []) {
-        const isBusiness = businessNumber && message.from === businessNumber;
-        const record = toRecord(message, isBusiness
-          ? { direction: 'out', origin: 'app', businessNumber }
-          : { direction: 'in', origin: 'customer', businessNumber });
-        store.saveMessage(record);
-        saved += 1;
+      for (const chunk of Array.isArray(value.history) ? value.history : []) {
+        for (const thread of chunk.threads ?? []) {
+          for (const message of thread.messages ?? []) {
+            const isBusiness = businessNumber && message.from === businessNumber;
+            const record = toRecord(message, isBusiness
+              ? { direction: 'out', origin: 'app', threadId: thread.id }
+              : { direction: 'in', origin: 'customer' });
+            store.saveMessage(record);
+            saved += 1;
+          }
+        }
       }
-      // History sync and other unknown fields: tolerated, ignored.
     }
   }
   return saved;
