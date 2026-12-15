@@ -82,6 +82,13 @@ all three settings are present: `YCLOUD_WABA_ID` (digits),
 (`YCLOUD_SIGNING_SECRET` is a local test fallback). Meta and private MCP
 configuration are unchanged. There is no outbound message capability.
 
+For Docker Compose, put `YCLOUD_WABA_ID` and `YCLOUD_BUSINESS_NUMBER` in
+`whatsapp-state/ycloud-binding.conf` on the deployment host (one `KEY=value`
+per line, mode `600`). The optional file is ignored by Git and loaded only into
+`whatsapp-sidecar`. If it is absent, the YCloud route remains disabled. Keep
+`ycloud-signing-secret` in the separate read-only mount; do not put it in the
+binding file.
+
 Subscribe to the [YCloud events](https://nndocs.ycloud.com/reference/webhook-events-payloads)
 `whatsapp.inbound_message.received`, `whatsapp.smb.message.echoes`, and
 `whatsapp.smb.history`. The adapter verifies `YCloud-Signature` over the raw body

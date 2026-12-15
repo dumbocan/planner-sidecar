@@ -3,6 +3,9 @@ node_modules
 .env
 docker-compose.override.yml
 docker-compose.extra.yml
+
+# Deployment-local WhatsApp identifiers (WABA ID, business number).
+/whatsapp-state/ycloud-binding.conf
 docker-compose.sandbox.yml
 dist
 dist-runtime/
@@ -326,4 +329,3 @@ state/openclaw.json
 
 # Internal ODD task notes: never commit (public repository).
 odd/
-
