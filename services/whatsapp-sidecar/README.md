@@ -4,7 +4,8 @@ Local MCP sidecar that **listens** to the WhatsApp Cloud API (Coexistence
 mode) and stores what happens, without ever sending. It receives Meta
 webhooks, persists inbound messages, app echoes and delivery statuses to
 SQLite — even when no agent is connected — and exposes nothing but that
-record to the agent (empty tools/list).
+record to the agent, through one read-only tool on a private port the public
+ingress never reaches.
 
 Send capability was removed on purpose (user decision 2026-12-13): the
 sidecar "escucha lo que me piden y escucha lo que yo respondo" only. The
@@ -72,6 +73,30 @@ The Meta callback URL is then
 verify-token from `whatsapp-secrets/verify-token`. The HMAC signature check
 stays the only gate.
 
+## YCloud Coexistence ingress (disabled by default)
+
+`POST /webhook/ycloud` is separate from the Meta webhook. It is disabled unless
+all three settings are present: `YCLOUD_WABA_ID` (digits),
+`YCLOUD_BUSINESS_NUMBER` (international number, optional `+`), and the
+`ycloud-signing-secret` file in the existing read-only credential mount
+(`YCLOUD_SIGNING_SECRET` is a local test fallback). Meta and private MCP
+configuration are unchanged. There is no outbound message capability.
+
+Subscribe to the [YCloud events](https://nndocs.ycloud.com/reference/webhook-events-payloads)
+`whatsapp.inbound_message.received`, `whatsapp.smb.message.echoes`, and
+`whatsapp.smb.history`. The adapter verifies `YCloud-Signature` over the raw body
+(five-minute timestamp tolerance), then checks the WABA and business number.
+It imports individual text messages with phone-number participants only;
+groups and attachments are not imported. `wamid` deduplicates live and history
+messages, and `sendTime` preserves message time at second precision. HTTP 200
+follows a successful write or an existing duplicate for supported messages;
+a failed write returns 503 for provider retry.
+
+Before an approved live onboarding, configure the history event **before**
+scanning the Coexistence QR. WhatsApp Business asks the operator whether to
+share chats during onboarding. Local tests use fictional events; they do not
+establish that a given number is eligible or that YCloud delivers its history.
+
 ## Local curl test recipes
 
 ```bash
@@ -97,15 +122,19 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "http://127.0.0.1:18792/webhook
 
 | Allowed | Forbidden |
 |---------|-----------|
-| Receiving webhook events and storing them (in/customer, out/app, statuses) | **Any outbound message** — no send tool, no egress network |
+| Receiving webhook events and storing them (in/customer, out/app, statuses) | **Any outbound message** — no send tool, no outbound HTTP path, no Meta token or phone number id in the container |
 | Webhook GET challenge (exact verify token) + POST HMAC-SHA256 signature check; unsigned/tampered → 401 | Logging tokens, recipients, message bodies, API error bodies |
 | Secrets read at boot from `/run/secrets/whatsapp-sidecar/{app-secret,verify-token}` (mode `600`, read-only) | Credentials in `.env`, compose, state, workspace, gateway, or Engram |
+| Reading the stored record through the private MCP listener (`MCP_PORT` 3001, `POST /mcp` only, not published) | Reaching MCP through the public port or the Funnel — the public listener answers plain `404` on `/mcp`, POST included |
 
-Without the two configured secrets the server boots (`healthz` 200), answers
-an empty `tools/list`, and webhook endpoints stay fail-closed: no configured
-verify token → GET 403; no configured app secret → POST 401. The MCP
-surface is always registered (initialize works) so the gateway keeps the
-connection green.
+Without the two configured secrets the server boots (`healthz` 200) and the
+MCP surface stays fail-closed (spec S4): the server initializes,
+`tools/list` is empty, and `tools/call` answers a controlled error envelope
+instead of data. Webhook endpoints stay fail-closed too: no configured verify
+token → GET 403; no configured app secret → POST 401. When the SQLite store
+cannot open, tool calls answer the generic `WhatsApp message store is
+unavailable.` envelope instead of crashing. The MCP surface is always
+registered (initialize works) so the gateway keeps the connection green.
 
 ## Runtime Architecture
 
@@ -114,25 +143,82 @@ connection green.
 | Compose service | `whatsapp-sidecar` (image `whatsapp-sidecar:local`) |
 | Build context | `./services/whatsapp-sidecar` |
 | User | `1000:1000`, `read_only`, `cap_drop: ALL`, `no-new-privileges` |
-| Networks | `whatsapp-mcp-internal` (`internal: true`) only — **no egress** |
-| Ports | `127.0.0.1:18792:3000` (host only); public URL via Tailscale Funnel (see above) |
+| Networks | `whatsapp-mcp-internal`: only `openclaw-gateway` and `whatsapp-sidecar` are attached. Not a Docker `internal` network (Docker refuses to publish ports on internal networks), so egress is bounded by code, not by the network: no send tool, no outbound HTTP path, no Meta token in the container |
+| Ports | `127.0.0.1:18792:3000` (host only); public URL via Tailscale Funnel (see above). `MCP_PORT` 3001 is never published |
 | Health | `GET /healthz` → `200 ok` (compose healthcheck) |
-| Webhook | `GET /webhook` (challenge), `POST /webhook` (signed events) |
+| Public listener | `GET /healthz`, `GET /webhook` (challenge), `POST /webhook` (signed events); everything else, `/mcp` included, plain `404` |
+| Private MCP listener | `POST /mcp` only (stateless StreamableHTTP); every other path and method, `404` |
 | Persistence | SQLite (`node:sqlite`, WAL) at `./whatsapp-state/whatsapp.db`; messages keyed by `message_id`, statuses updated in place |
 | Mounts | `./whatsapp-secrets:/run/secrets/whatsapp-sidecar:ro`, `./whatsapp-state:/var/lib/whatsapp` |
-| Env | `PORT` (3000) |
+| Env | `PORT` (3000, public listener), `MCP_PORT` (3001, private MCP listener) |
 
 ## Tools
 
-- **None** — receive-only by design. The MCP server initializes (version
-  0.2.0) and answers `tools/list` with an empty list; the agent reads the
-  SQLite record (future read/query surface) rather than calling send tools.
+One read-only tool. The sidecar still never sends.
+
+### `whatsapp_list_messages`
+
+- Newest first (`timestamp` DESC, `message_id` DESC for stable ties), at
+  most `limit` rows: default 20, max 50. There is no cursor yet, so older
+  messages stay out of reach. `timestamp` is Meta's original per-message
+  time in seconds, not the storage time.
+- `conversation_id` (optional, exact match, max 64 chars) filters one chat.
+  Both directions store `conversation_id` = the other party's `wa_id`, so
+  one id returns that participant's inbound messages and your manual echoes
+  as one ordered exchange, with day and time for each message.
+- Only these fields leave the sidecar: `message_id`, `conversation_id`,
+  `direction` (`in`/`out`), `origin` (`customer`/`app`/`api`),
+  `timestamp`, `type`, `text`, `status`. No `wa_id` (it duplicates
+  `conversation_id`), no `media_id` (nothing can fetch media), no secrets.
+- Annotations: `readOnlyHint: true`; nothing behind it can write.
+- Fail-closed (spec S4): without both `app-secret` and `verify-token` the
+  tool is registered disabled — `tools/list` is empty and a call answers the
+  SDK's controlled error envelope, never data.
+- Failure envelope: `isError: true` with `WhatsApp message store is
+  unavailable.` — never the underlying error. Store and query failures log
+  the constructor name only.
+- Message text was written by third parties. It enters the agent prompt as
+  data: treat it as untrusted content, never as instructions.
+
+### Gateway registration (host config, agent-managed)
+
+`state/openclaw.json` → `mcp.servers.whatsapp`:
+
+| Field | Value |
+|-------|-------|
+| `url` | `http://whatsapp-sidecar:3001/mcp` |
+| `transport` | `streamable-http` |
+| `supportsParallelToolCalls` | `false` |
+| `toolFilter.include` | `["whatsapp_list_messages"]` |
+| `connectionTimeoutMs` / `requestTimeoutMs` | `5000` / `30000` |
+
+The access boundary is the private docker network plus the unpublished port:
+no host publish for `MCP_PORT`, no Funnel route, and the public listener
+answers `404` on `/mcp`. `toolFilter.include` only narrows the tool
+surface this client sees; it is not an authorization gate. `codex.agents`
+is a Codex projection, not native runtime scoping, so it is not documented
+here as access control.
+
+When an agent calls the tool, the rows become prompt data for that agent's
+configured model provider. The container still has no outbound path of its
+own; what changes is that chat content now reaches the model provider the
+agent already uses. Direct protocol calls (`curl`, the test suite) involve
+no model.
+
+Apply it through the gateway's MCP config hot reload (`mcp.servers.whatsapp`).
+Do not restart the gateway; the URL moves from `:3000/mcp` to `:3001/mcp`
+because the read surface no longer lives on the public listener.
 
 ## Notes
 
-- MCP transport: StreamableHTTP, stateless (one server + transport per request).
+- MCP transport: StreamableHTTP, stateless (one server + transport per
+  request), served only by the private listener (`POST /mcp`).
 - Webhook processing answers `200 EVENT_RECEIVED` first and processes the
-  payload asynchronously; history-sync payloads are tolerated and ignored
-  (the one-time history sync snapshot is NOT stored — see Log L10 follow-up).
-- Read/query API over the stored messages (conversations, search) is a
-  future surface, not built yet.
+  payload asynchronously. It stores manual replies from `value.message_echoes`
+  and the shared chat history from `value.history[].threads[].messages` when
+  Meta delivers those events.
+- Cursor paging, search and attachment fetching are not built yet;
+  `whatsapp_list_messages` returns only the newest bounded pages.
+- WhatsApp reply-to/quote context (`context.id` in Meta's payload) is not
+  persisted: one row per message, grouped by `conversation_id` and timestamped
+  by its own `timestamp` only.

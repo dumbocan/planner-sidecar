@@ -33,6 +33,16 @@ export function openStore(dbPath, { logger = console } = {}) {
     ON CONFLICT(message_id) DO NOTHING
   `);
   const updateStatus = db.prepare('UPDATE messages SET status = ? WHERE message_id = ?');
+  // Read surface for the private MCP tool (spec S11): newest first, with a
+  // message_id tiebreak so equal timestamps page deterministically. The NULL
+  // guard keeps one prepared statement for the filtered and unfiltered page.
+  const listPage = db.prepare(`
+    SELECT message_id, conversation_id, direction, origin, timestamp, type, text, status
+    FROM messages
+    WHERE ? IS NULL OR conversation_id = ?
+    ORDER BY timestamp DESC, message_id DESC
+    LIMIT ?
+  `);
 
   function saveMessage(record) {
     try {
@@ -41,8 +51,10 @@ export function openStore(dbPath, { logger = console } = {}) {
         record.timestamp ?? null, record.type ?? null, record.text ?? null,
         record.mediaId ?? null, record.conversationId ?? null, record.status ?? 'received',
       );
+      return true;
     } catch (error) {
       logger.error(JSON.stringify({ event: 'whatsapp_store_failure', error: error?.constructor?.name ?? 'Error' }));
+      return false;
     }
   }
 
@@ -54,5 +66,11 @@ export function openStore(dbPath, { logger = console } = {}) {
     }
   }
 
-  return { db, saveMessage, applyStatus };
+  // Column list is the caller-visible contract: no wa_id (identical to
+  // conversation_id), no media_id (nothing can fetch media).
+  function listMessages({ conversationId = null, limit }) {
+    return listPage.all(conversationId, conversationId, limit);
+  }
+
+  return { db, saveMessage, applyStatus, listMessages };
 }

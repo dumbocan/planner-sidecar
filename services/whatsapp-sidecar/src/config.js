@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { phoneId } from './ycloud.js';
 
 // Secrets live at /run/secrets/whatsapp-sidecar/{token,phone-number-id}
 // (mode 600, mounted read-only), mirroring the laia-imap-sidecar pattern.
@@ -23,7 +24,12 @@ async function readSecretFile(name) {
 export async function loadConfig(env = process.env) {
   const appSecret = await readSecretFile('app-secret') ?? env.WHATSAPP_APP_SECRET ?? null;
   const verifyToken = await readSecretFile('verify-token') ?? env.WHATSAPP_VERIFY_TOKEN ?? null;
-  return { appSecret, verifyToken };
+  const wabaId = env.YCLOUD_WABA_ID;
+  const businessNumber = phoneId(env.YCLOUD_BUSINESS_NUMBER);
+  const secret = /^\d+$/.test(wabaId ?? '') && businessNumber
+    ? await readSecretFile('ycloud-signing-secret') ?? env.YCLOUD_SIGNING_SECRET
+    : null;
+  return { appSecret, verifyToken, ycloud: secret ? { secret, wabaId, businessNumber } : null };
 }
 
 export function configIsUsable(config) {
