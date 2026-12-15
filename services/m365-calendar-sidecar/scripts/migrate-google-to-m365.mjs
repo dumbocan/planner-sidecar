@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 /**
  * migrate-google-to-m365.mjs
- * 
+ *
  * Migrates all events from Google Calendar to Microsoft 365 Calendar.
- * 
+ *
  * Usage:
  *   node scripts/migrate-google-to-m365.mjs [--dry-run] [--account laia]
- * 
+ *
  * This script:
  *   1. Lists all calendars from Google
  *   2. Fetches all events from each calendar (full history)
  *   3. Creates each event in Microsoft 365
  *   4. Reports results (success/fail/skip counts)
- * 
+ *
  * Environment:
  *   GOOGLE_READ_URL  - Google Read sidecar URL (default: http://google-read-sidecar:3000/mcp)
  *   M365_CALENDAR_URL - M365 Calendar sidecar URL (default: http://m365-calendar-sidecar:3000/mcp)
@@ -56,7 +56,7 @@ async function mcpCall(url, method, params = {}, id = 1) {
   if (newSessionId) sessionId = newSessionId;
 
   const text = await resp.text();
-  
+
   // Parse SSE response
   for (const line of text.split('\n')) {
     if (line.startsWith('data: ')) {
@@ -72,7 +72,7 @@ async function mcpCall(url, method, params = {}, id = 1) {
       }
     }
   }
-  
+
   throw new Error(`No valid MCP response from ${url}`);
 }
 
@@ -111,7 +111,7 @@ async function googleListEvents(account, timeMin, timeMax, pageToken = null) {
     max_results: 250,
   };
   if (pageToken) args.page_token = pageToken;
-  
+
   return mcpTool(GOOGLE_READ_URL, 'google-read__calendar_list_events', args);
 }
 
@@ -132,18 +132,18 @@ async function m365CreateEvent(event, calendarId = null) {
     location: event.location?.displayName || event.location || '',
     is_all_day: !!event.start?.date,
   };
-  
+
   if (calendarId) {
     args.calendar_id = calendarId;
   }
-  
+
   // Add attendees if present
   if (event.attendees && event.attendees.length > 0) {
     args.attendees = event.attendees
       .filter(a => a.email)
       .map(a => ({ email: a.email, name: a.displayName || a.email }));
   }
-  
+
   return mcpTool(M365_CALENDAR_URL, 'calendar_create_event', args);
 }
 
@@ -184,7 +184,7 @@ async function main() {
 
   // Step 1: List Google events (full history)
   console.log('📅 Step 1: Fetching events from Google Calendar...');
-  
+
   const timeMin = '2020-01-01T00:00:00Z';
   const timeMax = '2030-12-31T23:59:59Z';
   let allEvents = [];
@@ -194,17 +194,17 @@ async function main() {
   do {
     page++;
     console.log(`  Fetching page ${page}...`);
-    
+
     const result = await googleListEvents(ACCOUNT, timeMin, timeMax, pageToken);
     const data = parseToolText(result);
-    
+
     if (data && Array.isArray(data.events)) {
       allEvents = allEvents.concat(data.events);
       console.log(`  Found ${data.events.length} events (total: ${allEvents.length})`);
     }
-    
+
     pageToken = data?.next_page_token || null;
-    
+
     // Rate limit
     if (pageToken) await sleep(500);
   } while (pageToken);
@@ -222,22 +222,22 @@ async function main() {
   const defaultCalendar = Array.isArray(m365Calendars)
     ? m365Calendars.find(c => c.is_default) || m365Calendars[0]
     : null;
-  
+
   if (defaultCalendar) {
     console.log(`  Using calendar: ${defaultCalendar.name} (${defaultCalendar.id})\n`);
   }
 
   // Step 3: Migrate events
   console.log('🔄 Step 3: Migrating events...\n');
-  
+
   for (let i = 0; i < allEvents.length; i++) {
     const event = allEvents[i];
     stats.total++;
-    
+
     const title = event.summary || '(No title)';
     const date = event.start?.dateTime || event.start?.date || 'unknown';
     const progress = `[${i + 1}/${allEvents.length}]`;
-    
+
     // Skip cancelled events
     if (event.status === 'cancelled') {
       console.log(`  ${progress} ⏭️  SKIP (cancelled): ${title}`);
@@ -259,7 +259,7 @@ async function main() {
     }
 
     console.log(`  ${progress} 📝 ${title} (${date})`);
-    
+
     if (DRY_RUN) {
       console.log(`        → Would create in M365`);
       stats.created++;
@@ -269,7 +269,7 @@ async function main() {
     try {
       const result = await m365CreateEvent(event, defaultCalendar?.id);
       const data = parseToolText(result);
-      
+
       if (data && !data.error) {
         console.log(`        ✅ Created`);
         stats.created++;
@@ -298,14 +298,14 @@ async function main() {
   console.log(`  Created:       ${stats.created}`);
   console.log(`  Skipped:       ${stats.skipped}`);
   console.log(`  Failed:        ${stats.failed}`);
-  
+
   if (stats.errors.length > 0) {
     console.log('\n  Errors:');
     for (const e of stats.errors) {
       console.log(`    - ${e.title}: ${e.error}`);
     }
   }
-  
+
   console.log('═══════════════════════════════════════════════════════════');
 
   return stats;
