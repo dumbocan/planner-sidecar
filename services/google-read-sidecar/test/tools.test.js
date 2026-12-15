@@ -1,5 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as toolsModule from '../src/tools.js';
+
+test('Calendar write failures report safe Google status categories without provider details', () => {
+  const cases = [
+    [400, 'Google Calendar rejected the event data. Check the dates, times, and fields.'],
+    [401, 'Google Calendar did not accept the Laia account authorization.'],
+    [403, 'Google Calendar denied the write. Check the Laia account authorization and permission to edit this event.'],
+    [404, 'Google Calendar could not find the calendar or event for the Laia account.'],
+    [429, 'Google Calendar rate-limited the write.'],
+    [503, 'Google Calendar reported a service error. Check the event before trying again.'],
+    [undefined, 'The Google Calendar write failed without a recognized Google response. Check the request fields or the connector.'],
+  ];
+  for (const [status, message] of cases) {
+    const error = Object.assign(new Error('private event contents'), {
+      response: { status, data: { error: { message: 'private upstream details' } } },
+    });
+    assert.deepEqual(toolsModule.calendarWriteFailure(error), {
+      content: [{ type: 'text', text: message }], isError: true,
+    });
+  }
+});
 
 import {
   ALLOWED_SCOPES,

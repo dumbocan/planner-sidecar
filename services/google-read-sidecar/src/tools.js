@@ -1,5 +1,24 @@
 import { createHash } from 'node:crypto';
 
+export function calendarWriteFailure(error) {
+  // Google client errors can contain request bodies and credentials. Only the
+  // HTTP status crosses the boundary, via fixed messages rather than raw errors.
+  const status = error?.response?.status;
+  let text;
+  switch (status) {
+    case 400: text = 'Google Calendar rejected the event data. Check the dates, times, and fields.'; break;
+    case 401: text = 'Google Calendar did not accept the Laia account authorization.'; break;
+    case 403: text = 'Google Calendar denied the write. Check the Laia account authorization and permission to edit this event.'; break;
+    case 404: text = 'Google Calendar could not find the calendar or event for the Laia account.'; break;
+    case 429: text = 'Google Calendar rate-limited the write.'; break;
+    default:
+      text = Number.isInteger(status) && status >= 500 && status <= 599
+        ? 'Google Calendar reported a service error. Check the event before trying again.'
+        : 'The Google Calendar write failed without a recognized Google response. Check the request fields or the connector.';
+  }
+  return { content: [{ type: 'text', text }], isError: true };
+}
+
 export const REQUIRED_SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
   'https://www.googleapis.com/auth/calendar.freebusy',

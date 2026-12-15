@@ -30,7 +30,7 @@ contact write are permitted only on the `laia` account.
 | Calendar event list/create/update/delete for slot `laia` | Calendar event write/delete from slot `personal` (defense-in-depth runtime guard, API rejects at token layer) |
 | Contact search/get for both slots; contact create/update for slot `laia` | Contact create/update from slot `personal` (defense-in-depth runtime guard, API rejects at token layer) |
 | Two-account keyring (`laia`, `personal`), loaded from secrets dir | Extra accounts, refresh tokens in Engram/workspace/logs |
-| Failures collapse to the generic envelope `Google read-only integration is unavailable.` | Logging API error bodies, message bodies, message IDs, refresh tokens, or client secrets |
+| Calendar write failures use fixed messages based on Google’s HTTP status; other tool failures use the generic envelope `Google read-only integration is unavailable.` | Logging or returning API error bodies, message bodies, message IDs, refresh tokens, or client secrets |
 
 Scope validation is two-sided: `validateGrantedScopes` throws if any
 granted scope is outside `ALLOWED_SCOPES` (forbidden check) or if a
@@ -120,7 +120,7 @@ Engram, and do not use the deprecated out-of-band copy/paste flow.
 | Symptom | Likely cause | What to check |
 |---------|--------------|---------------|
 | Healthcheck fails on `/healthz` | Container not listening on `3000`, or wrong network | `docker compose ps google-read-sidecar`, `docker compose logs google-read-sidecar` |
-| Every tool returns `Google read-only integration is unavailable.` | Account files missing/invalid, or scope drift on refresh | `google-secrets/` contents (mode `600`), token JSON shape, `validateGrantedScopes` failures |
+| Tools return `Google read-only integration is unavailable.` | Account files missing/invalid, scope drift on refresh, or another tool error | Check account setup and `validateGrantedScopes` failures without printing credentials. Calendar write tools report rejected data (400), authorization (401), denied write (403), missing calendar/event (404), rate limiting (429), or Google service errors (5xx) separately. |
 | `account "personal" is not available` | Optional account present but not initialized | Ok; `personal` is optional. `laia` is required. |
 | `forbidden scope granted: …` | OAuth flow approved a forbidden scope | Re-authorize with only the scopes printed by `scripts/authorize.js` |
 | `write operations require the laia account` | `account` is `personal` (or anything other than `laia`) for a write tool | Switch `account` to `laia`. The runtime guard is defense-in-depth; Google's per-token scope is the real boundary. |

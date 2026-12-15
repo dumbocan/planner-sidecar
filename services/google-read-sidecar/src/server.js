@@ -7,7 +7,7 @@ import { z } from 'zod';
 
 import { createGoogleClients } from './google-client.js';
 import { createPdfToolClient } from './pdf-tool-client.js';
-import { createReadTools } from './tools.js';
+import { calendarWriteFailure, createReadTools } from './tools.js';
 
 const port = Number(process.env.PORT ?? 3000);
 let clientsPromise;
@@ -103,7 +103,7 @@ function createMcpServer() {
       account: writeAccountField,
     }),
   }, async (input) => {
-    try { return result(await (await getTools()).calendarCreateEvent(input)); } catch (error) { return failure(error); }
+    try { return result(await (await getTools()).calendarCreateEvent(input)); } catch (error) { return calendarWriteFailure(error); }
   });
   server.registerTool('calendar_update_event', {
     description: 'Patch a Calendar event. Write operations are restricted to the laia account; the runtime rejects other accounts even if the schema is bypassed.',
@@ -119,7 +119,7 @@ function createMcpServer() {
       account: writeAccountField,
     }),
   }, async (input) => {
-    try { return result(await (await getTools()).calendarUpdateEvent(input)); } catch (error) { return failure(error); }
+    try { return result(await (await getTools()).calendarUpdateEvent(input)); } catch (error) { return calendarWriteFailure(error); }
   });
   server.registerTool('calendar_delete_event', {
     description: 'Delete a Calendar event. Write operations are restricted to the laia account; the runtime rejects other accounts even if the schema is bypassed.',
@@ -129,7 +129,7 @@ function createMcpServer() {
       account: writeAccountField,
     }),
   }, async (input) => {
-    try { return result(await (await getTools()).calendarDeleteEvent(input)); } catch (error) { return failure(error); }
+    try { return result(await (await getTools()).calendarDeleteEvent(input)); } catch (error) { return calendarWriteFailure(error); }
   });
   server.registerTool('contacts_search', {
     description: 'Search Contacts by free-text query. Returns sanitized display name, given/family name, emails, phones, organization. Read-only.',
