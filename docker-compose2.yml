@@ -310,6 +310,11 @@ services:
     environment:
       PORT: "3000"
       WHATSAPP_SECRETS_DIR: /run/secrets/whatsapp-sidecar
+      # YCloud Coexistence binding: the real WABA ID and business phone are
+      # filled in during onboarding. Empty/unset keeps the YCloud ingress
+      # disabled (404) even though the signing secret file exists.
+      YCLOUD_WABA_ID: "1684915893361400"
+      YCLOUD_BUSINESS_NUMBER: "34654535612"
     ports:
       # Localhost only: webhook ingress for a future host-side reverse proxy or
       # tunnel (Meta needs a public HTTPS URL). MCP stays gateway-internal.
