@@ -105,6 +105,7 @@ services:
       - outlook-mcp-internal
       - calendar-mcp-internal
       - whatsapp-mcp-internal
+      - whatsapp-contact-categories-internal
 
   openclaw-cli:
     <<: *openclaw-gentle-ai
@@ -338,6 +339,46 @@ services:
     networks:
       - whatsapp-mcp-internal
 
+  whatsapp-contact-categories:
+    # Same image, separate command and private SQLite volume. No message DB,
+    # no webhook secrets, no published ports, only the internal category network.
+    image: whatsapp-sidecar:local
+    build:
+      context: ./services/whatsapp-sidecar
+    command: ["node", "src/category-service.js"]
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    volumes:
+      # Named volume over /home/node (an image directory owned by uid 1000), so
+      # the nonroot service can create its DB without chowning host state. This
+      # never mounts ./whatsapp-state (message DB) or ./whatsapp-secrets.
+      - "whatsapp-contact-categories-data:/home/node"
+    environment:
+      PORT: "3000"
+      WHATSAPP_CATEGORY_DB_PATH: /home/node/.whatsapp-categories/categories.db
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - whatsapp-contact-categories-internal
+
   outlook-mail-sidecar:
     image: outlook-mail-sidecar:local
     build:
@@ -434,6 +475,9 @@ services:
           - pdf-tool-sidecar
       pdf-egress: {}
 
+volumes:
+  whatsapp-contact-categories-data:
+
 networks:
   default:
     driver_opts:
@@ -493,6 +537,13 @@ networks:
       com.docker.network.driver.mtu: "1400"
 
   whatsapp-webhook:
+    internal: true
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"
+
+  # Isolated internal network: only the gateway and the private category
+  # service are attached, with no egress and no published ports.
+  whatsapp-contact-categories-internal:
     internal: true
     driver_opts:
       com.docker.network.driver.mtu: "1400"
