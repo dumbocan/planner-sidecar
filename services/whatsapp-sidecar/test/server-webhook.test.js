@@ -545,6 +545,47 @@ test('YCloud stores supported inbound media and queues only live inbound; echoes
   assert.equal(jobs[0].status, 'pending');
 });
 
+test('public listener logs one privacy-safe request line with route, method, and status', async () => {
+  const sidecar = boot({ port: 18817, mcpPort: 18818, dbFile: join(dbDir, 'request-log.db') });
+  await ready(sidecar);
+  const marker = 'marker-body-must-not-be-logged-9f2c';
+  const parseRequestLogs = () => sidecar.output.join('').split('\n')
+    .map((line) => { try { return JSON.parse(line); } catch { return null; } })
+    .filter((entry) => entry?.event === 'whatsapp_request');
+  async function waitForLog(predicate) {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const matches = parseRequestLogs().filter(predicate);
+      if (matches.length > 0) return matches;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.fail(`no matching whatsapp_request log\n${sidecar.output.join('')}`);
+  }
+
+  const badSignature = await fetch(`${sidecar.publicBase}/webhook`, {
+    method: 'POST',
+    body: JSON.stringify({ marker }),
+    headers: { 'content-type': 'application/json', 'x-hub-signature-256': 'sha256=deadbeef' },
+  });
+  assert.equal(badSignature.status, 401);
+  const unauthorized = await waitForLog((entry) => entry.route === 'meta-webhook' && entry.method === 'POST' && entry.status === 401);
+  assert.equal(unauthorized.length, 1);
+  assert.deepEqual(unauthorized[0], { event: 'whatsapp_request', route: 'meta-webhook', method: 'POST', status: 401 });
+  assert.ok(!sidecar.output.join('').includes(marker), 'request logs must not contain body text');
+
+  const health = await fetch(`${sidecar.publicBase}/healthz`);
+  assert.equal(health.status, 200);
+  const healthLogs = await waitForLog((entry) => entry.route === 'health' && entry.method === 'GET' && entry.status === 200);
+  assert.equal(healthLogs.length, 1);
+  assert.deepEqual(healthLogs[0], { event: 'whatsapp_request', route: 'health', method: 'GET', status: 200 });
+
+  const unknown = await fetch(`${sidecar.publicBase}/does-not-exist?token=secret-query`, { method: 'POST' });
+  assert.equal(unknown.status, 404);
+  const otherLogs = await waitForLog((entry) => entry.route === 'other' && entry.method === 'POST' && entry.status === 404);
+  assert.equal(otherLogs.length, 1);
+  assert.deepEqual(otherLogs[0], { event: 'whatsapp_request', route: 'other', method: 'POST', status: 404 });
+  assert.ok(!sidecar.output.join('').includes('secret-query'), 'request logs must not contain query strings');
+});
+
 test('whatsapp_list_messages exposes additive attachment and transcript fields without changing message semantics', async () => {
   const sidecar = boot({ port: 18815, mcpPort: 18816, dbFile: join(dbDir, 'media-tool.db') });
   await ready(sidecar);

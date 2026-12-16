@@ -134,10 +134,44 @@ function createSession() {
   return { server, transport, ready: server.connect(transport) };
 }
 
+function publicRoute(req) {
+  const path = req.url?.split('?', 1)[0];
+  if (req.method === 'GET' && req.url === '/healthz') return 'health';
+  if (path === '/webhook/ycloud') return 'ycloud-webhook';
+  if ((req.method === 'GET' || req.method === 'POST') && req.url?.startsWith(webhookPath())) return 'meta-webhook';
+  return 'other';
+}
+
+// Exactly one privacy-safe line per public request, including statuses written
+// by route handlers. Only the final status is logged: an aborted/oversized
+// request destroyed before reply has none, so status 0 is recorded.
+function logPublicRequest(req, res, route) {
+  let status = 0;
+  let logged = false;
+  const emit = () => {
+    if (logged) return;
+    logged = true;
+    console.error(JSON.stringify({ event: 'whatsapp_request', route, method: req.method, status }));
+  };
+  const writeHead = res.writeHead;
+  res.writeHead = function (code, ...args) {
+    status = code;
+    return writeHead.call(this, code, ...args);
+  };
+  const end = res.end;
+  res.end = function (...args) {
+    const result = end.apply(this, args);
+    emit();
+    return result;
+  };
+  res.on('close', emit);
+}
+
 // Provider webhooks + health only (spec S8): every other path — including /mcp and
 // any POST to it — falls through to the plain 404 below, so the public ingress
 // can never reach the agent-facing read surface.
 const httpServer = createServer(async (req, res) => {
+  logPublicRequest(req, res, publicRoute(req));
   if (req.method === 'GET' && req.url === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');
