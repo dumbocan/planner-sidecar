@@ -339,6 +339,39 @@ services:
     networks:
       - whatsapp-mcp-internal
 
+  whatsapp-media-worker:
+    # Local attachment downloader + faster-whisper transcription worker.
+    # Separate non-root read-only container: no ports, no send path, no audio
+    # to any model provider. Reuses the gateway image and mounts only state,
+    # secrets, local transcription tools and its two read-only scripts.
+    image: openclaw-gentle-ai:4.2.0
+    user: "1000:1000"
+    working_dir: /app
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      - "./whatsapp-state:/var/lib/whatsapp:rw"
+      - "./whatsapp-secrets:/run/secrets/whatsapp-sidecar:ro"
+      - "./state/local-tools:/home/node/.openclaw/local-tools:ro"
+      - "./services/whatsapp-sidecar/src/media-worker.js:/app/media-worker.js:ro"
+      - "./services/transcribe.py:/app/transcribe.py:ro"
+    environment:
+      WHATSAPP_DB_PATH: /var/lib/whatsapp/whatsapp.db
+      WHATSAPP_ATTACHMENTS_DIR: /var/lib/whatsapp/attachments
+      WHATSAPP_SECRETS_DIR: /run/secrets/whatsapp-sidecar
+      WHATSAPP_TRANSCRIBE_PYTHON: /home/node/.openclaw/local-tools/whisper-venv/bin/python
+      WHATSAPP_TRANSCRIBE_SCRIPT: /app/transcribe.py
+      WHATSAPP_HF_HOME: /home/node/.openclaw/local-tools/hf-cache
+      WHATSAPP_WHISPER_MODEL: small
+    command: ["node", "/app/media-worker.js"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: unless-stopped
+
   whatsapp-contact-categories:
     # Same image, separate command and private SQLite volume. No message DB,
     # no webhook secrets, no published ports, only the internal category network.

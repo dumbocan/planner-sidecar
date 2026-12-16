@@ -21,6 +21,9 @@ const QUESTION = 'Hola desde el test';
 const ANSWER = 'Respuesta sintetica desde la app';
 const OTHER_TEXT = 'Otro cliente';
 const T0 = 1700000000;
+const EMPTY_MEDIA_FIELDS = {
+  transcript: null, transcript_status: null, attachment_path: null, attachment_status: null, original_name: null,
+};
 
 const children = [];
 
@@ -206,10 +209,18 @@ test('whatsapp_list_messages groups one participant, newest first, read-only', a
   assert.deepEqual(page.messages.map((message) => message.message_id), ['wamid.g3', 'wamid.g2', 'wamid.g1']);
   // Same input, same page: ordering is stable.
   assert.deepEqual((await callTool(sidecar, {})).payload, page);
-  // Only the necessary fields leave the sidecar.
+  // Only the necessary fields leave the sidecar (legacy keys plus additive
+  // attachment/transcript projections).
   assert.deepEqual(
     Object.keys(page.messages[0]).sort(),
-    ['conversation_id', 'direction', 'message_id', 'origin', 'status', 'text', 'timestamp', 'type'],
+    [
+      'attachment_path', 'attachment_status', 'conversation_id', 'direction', 'message_id',
+      'origin', 'original_name', 'status', 'text', 'timestamp', 'transcript', 'transcript_status', 'type',
+    ],
+  );
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(page.messages[0]).filter(([key]) => key in EMPTY_MEDIA_FIELDS)),
+    EMPTY_MEDIA_FIELDS,
   );
   // One participant = the question (in/customer) plus the manual reply
   // (out/app), each with its own original Meta timestamp.
@@ -305,7 +316,7 @@ test('whatsapp_list_messages pages one conversation by date window and keyset cu
   assert.deepEqual(firstDefault.payload.messages, expected.slice(0, 20).map((message) => ({
     message_id: message.id, conversation_id: pagedPeer, direction: message.direction,
     origin: message.origin, timestamp: message.timestamp, type: 'text',
-    text: `Synthetic ${message.id}`, status: 'received',
+    text: `Synthetic ${message.id}`, status: 'received', ...EMPTY_MEDIA_FIELDS,
   })));
   assert.equal(typeof firstDefault.payload.next_cursor, 'string');
   const secondDefault = await callTool(sidecar, { conversation_id: pagedPeer, cursor: firstDefault.payload.next_cursor });
@@ -455,6 +466,7 @@ test('YCloud stores inbound, handset echoes and both history directions before a
   assert.deepEqual(listed.payload, { messages: [4, 3, 2, 1].map((i) => ({
     message_id: `wamid.y${i}`, conversation_id: PEER, direction: i % 2 ? 'in' : 'out',
     origin: i % 2 ? 'customer' : 'app', timestamp: T0 + i, type: 'text', text: `Synthetic y${i}`, status: 'received',
+    ...EMPTY_MEDIA_FIELDS,
   })) });
 });
 
@@ -486,4 +498,154 @@ test('YCloud returns retryable 503 when SQLite cannot write and stores once afte
   assert.deepEqual(await yPost(sidecar, event), [200, 'EVENT_RECEIVED']);
   assert.deepEqual(await yPost(sidecar, event), [200, 'EVENT_RECEIVED']);
   assert.deepEqual((await callTool(sidecar, {})).payload.messages.map((message) => message.message_id), ['wamid.y2']);
+});
+
+test('YCloud stores supported inbound media and queues only live inbound; echoes and history are not queued', async () => {
+  const sidecar = boot({ port: 18813, mcpPort: 18814, dbFile: join(dbDir, 'ycloud-media.db'), extraEnv: ycloud });
+  await ready(sidecar);
+  const media = {
+    link: 'https://api.ycloud.com/v2/whatsapp/media/synthetic-media',
+    id: 'ym1', mimeType: 'image/jpeg', filename: 'synthetic.jpg', sha256: 'a'.repeat(64),
+  };
+  const live = yEvent(Y_IN, 'whatsappInboundMessage', 'y1', { type: 'image', image: media, text: undefined });
+  assert.deepEqual(await yPost(sidecar, live), [200, 'EVENT_RECEIVED']);
+  // Duplicate live event is acknowledged without a second job.
+  assert.deepEqual(await yPost(sidecar, live), [200, 'EVENT_RECEIVED']);
+  const echo = yEvent(Y_OUT, 'whatsappMessage', 'y2', { type: 'image', image: media, text: undefined });
+  assert.deepEqual(await yPost(sidecar, echo), [200, 'EVENT_RECEIVED']);
+  const history = yEvent(Y_HISTORY, 'whatsappInboundMessage', 'y3', { type: 'image', image: media, text: undefined });
+  assert.deepEqual(await yPost(sidecar, history), [200, 'EVENT_RECEIVED']);
+  // Unsupported media shape (no link) stays acknowledged-but-ignored like before.
+  const unsupported = yEvent(Y_IN, 'whatsappInboundMessage', 'y4', { type: 'image', image: { caption: 'x' }, text: undefined });
+  assert.deepEqual(await yPost(sidecar, unsupported), [200, 'EVENT_RECEIVED']);
+
+  const listed = await callTool(sidecar, { conversation_id: PEER });
+  assert.deepEqual(
+    listed.payload.messages.map((message) => [
+      message.message_id, message.direction, message.origin, message.type, message.text, message.status,
+      message.attachment_status, message.original_name, message.transcript_status,
+    ]),
+    [
+      ['wamid.y3', 'in', 'customer', 'image', null, 'received', null, null, null],
+      ['wamid.y2', 'out', 'app', 'image', null, 'received', null, null, null],
+      ['wamid.y1', 'in', 'customer', 'image', null, 'received', 'pending', 'synthetic.jpg', null],
+    ],
+  );
+  const db = new DatabaseSync(sidecar.dbFile, { readOnly: true });
+  const jobs = db.prepare('SELECT * FROM attachment_jobs ORDER BY message_id').all();
+  db.close();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].message_id, 'wamid.y1');
+  assert.equal(jobs[0].provider, 'ycloud');
+  assert.equal(jobs[0].media_id, 'ym1');
+  assert.equal(jobs[0].media_url, media.link);
+  assert.equal(jobs[0].mime_type, 'image/jpeg');
+  assert.equal(jobs[0].original_name, 'synthetic.jpg');
+  assert.equal(jobs[0].metadata_sha256, media.sha256);
+  assert.equal(jobs[0].status, 'pending');
+});
+
+test('whatsapp_list_messages exposes additive attachment and transcript fields without changing message semantics', async () => {
+  const sidecar = boot({ port: 18815, mcpPort: 18816, dbFile: join(dbDir, 'media-tool.db') });
+  await ready(sidecar);
+  const peer = '34655111003';
+  const body = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [{ changes: [{ field: 'messages', value: { messages: [
+      { from: peer, id: 'wamid.tool1', timestamp: String(T0), type: 'text', text: { body: 'Synthetic legacy text' } },
+      { from: peer, id: 'wamid.tool2', timestamp: String(T0 + 10), type: 'image', image: {
+        id: '9001', mime_type: 'image/jpeg', filename: 'synthetic.jpg',
+      } },
+      { from: peer, id: 'wamid.tool3', timestamp: String(T0 + 20), type: 'audio', audio: {
+        id: '9002', mime_type: 'audio/ogg',
+      } },
+    ] } }] }],
+  });
+  const accepted = await fetch(`${sidecar.publicBase}/webhook`, {
+    method: 'POST',
+    body,
+    headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(body) },
+  });
+  assert.equal(accepted.status, 200);
+  let listed;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    listed = (await callTool(sidecar, { conversation_id: peer })).payload;
+    if (listed.messages.length === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.deepEqual(listed.messages.map((message) => message.message_id), ['wamid.tool3', 'wamid.tool2', 'wamid.tool1']);
+  const [audioBefore, imageBefore, textRow] = listed.messages;
+  assert.equal(audioBefore.type, 'audio');
+  assert.equal(audioBefore.text, null);
+  assert.equal(audioBefore.attachment_status, 'pending');
+  assert.equal(audioBefore.attachment_path, null);
+  assert.equal(audioBefore.transcript, null);
+  assert.equal(audioBefore.transcript_status, null);
+  assert.equal(imageBefore.type, 'image');
+  assert.equal(imageBefore.attachment_status, 'pending');
+  assert.equal(imageBefore.original_name, 'synthetic.jpg');
+  assert.deepEqual(
+    { ...textRow },
+    {
+      message_id: 'wamid.tool1', conversation_id: peer, direction: 'in', origin: 'customer',
+      timestamp: T0, type: 'text', text: 'Synthetic legacy text', status: 'received',
+      ...EMPTY_MEDIA_FIELDS,
+    },
+  );
+
+  // Simulate the dedicated worker's additive rows in the same SQLite DB.
+  const db = new DatabaseSync(sidecar.dbFile);
+  db.prepare(`
+    UPDATE attachment_jobs
+       SET status = 'downloaded', attachment_path = ?, mime_type = ?, size_bytes = ?, sha256 = ?
+     WHERE message_id = ?
+  `).run('2023/11/wamid.tool2.jpg', 'image/jpeg', 42, 'b'.repeat(64), 'wamid.tool2');
+  db.prepare(`
+    UPDATE attachment_jobs
+       SET status = 'downloaded', attachment_path = ?, mime_type = ?, size_bytes = ?, sha256 = ?
+     WHERE message_id = ?
+  `).run('2023/11/wamid.tool3.ogg', 'audio/ogg', 84, 'c'.repeat(64), 'wamid.tool3');
+  db.prepare(`
+    INSERT INTO message_transcripts (message_id, status, transcript, model, attempts, created_at, updated_at)
+    VALUES ('wamid.tool3', 'completed', 'Synthetic transcript', 'small', 1, ?, ?)
+  `).run(T0 * 1000, T0 * 1000);
+  db.close();
+
+  const updated = await callTool(sidecar, { conversation_id: peer });
+  const [audio, image, text] = updated.payload.messages;
+  assert.equal(audio.message_id, 'wamid.tool3');
+  assert.equal(audio.direction, 'in');
+  assert.equal(audio.origin, 'customer');
+  assert.equal(audio.type, 'audio');
+  assert.equal(audio.text, null);
+  assert.equal(audio.attachment_path, '2023/11/wamid.tool3.ogg');
+  assert.equal(audio.attachment_status, 'downloaded');
+  assert.equal(audio.original_name, null);
+  assert.equal(audio.transcript, 'Synthetic transcript');
+  assert.equal(audio.transcript_status, 'completed');
+  assert.equal(image.attachment_path, '2023/11/wamid.tool2.jpg');
+  assert.equal(image.attachment_status, 'downloaded');
+  assert.equal(image.transcript, null);
+  assert.equal(image.transcript_status, null);
+  assert.equal(text.text, 'Synthetic legacy text');
+  assert.equal(text.attachment_status, null);
+
+  // Pagination and date-window keyset continue to work over the joined rows.
+  const firstPage = await callTool(sidecar, { conversation_id: peer, limit: 2 });
+  assert.deepEqual(firstPage.payload.messages.map((message) => message.message_id), ['wamid.tool3', 'wamid.tool2']);
+  assert.equal(typeof firstPage.payload.next_cursor, 'string');
+  const secondPage = await callTool(sidecar, {
+    conversation_id: peer, limit: 2, cursor: firstPage.payload.next_cursor,
+  });
+  assert.deepEqual(secondPage.payload.messages.map((message) => message.message_id), ['wamid.tool1']);
+  assert.equal('next_cursor' in secondPage.payload, false);
+  const windowed = await callTool(sidecar, { conversation_id: peer, from: T0 + 10, to: T0 + 20 });
+  assert.deepEqual(windowed.payload.messages.map((message) => message.message_id), ['wamid.tool2']);
+
+  const check = new DatabaseSync(sidecar.dbFile, { readOnly: true });
+  const stored = check.prepare("SELECT direction, origin, type, text, status FROM messages WHERE message_id = 'wamid.tool3'").get();
+  check.close();
+  assert.deepEqual({ ...stored }, {
+    direction: 'in', origin: 'customer', type: 'audio', text: null, status: 'received',
+  });
 });

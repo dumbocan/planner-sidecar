@@ -4,6 +4,23 @@ const MAX_BODY = 128 * 1024;
 const MAX_SIGNATURE_AGE_SECONDS = 300;
 const INBOUND = 'whatsappInboundMessage';
 const OUTBOUND = 'whatsappMessage';
+const MEDIA_TYPES = ['image', 'video', 'document', 'audio', 'sticker'];
+const LIVE_INBOUND = 'whatsapp.inbound_message.received';
+
+function mediaRef(message) {
+  if (!MEDIA_TYPES.includes(message.type)) return null;
+  const media = message[message.type];
+  if (!media || typeof media !== 'object' || typeof media.link !== 'string' || media.link.length === 0) return null;
+  return {
+    provider: 'ycloud',
+    mediaId: typeof media.id === 'string' ? media.id : null,
+    link: media.link,
+    mimeType: typeof media.mimeType === 'string' ? media.mimeType
+      : typeof media.mime_type === 'string' ? media.mime_type : null,
+    filename: typeof media.filename === 'string' ? media.filename : null,
+    sha256: typeof media.sha256 === 'string' ? media.sha256 : null,
+  };
+}
 
 export function phoneId(value) {
   return typeof value === 'string' && /^\+?[1-9]\d{1,14}$/.test(value) ? value.replace(/^\+/, '') : null;
@@ -43,19 +60,33 @@ function ingest(event, config, store) {
   if (message.wabaId !== config.wabaId || phoneId(isInbound ? message.to : message.from) !== config.businessNumber) {
     return [403, 'forbidden'];
   }
-  if (message.groupId || message.type !== 'text') return [200, 'EVENT_RECEIVED'];
+  const isText = message.type === 'text';
+  if (message.groupId || (!isText && !MEDIA_TYPES.includes(message.type))) return [200, 'EVENT_RECEIVED'];
 
   const peer = phoneId(isInbound ? message.from : message.to);
   const timestamp = typeof message.sendTime === 'string' ? Date.parse(message.sendTime) : NaN;
   // Use the WhatsApp ID, not the webhook or provider ID: live and history can
   // carry the same message under separate YCloud event IDs.
-  if (!peer || !Number.isFinite(timestamp) || typeof message.text?.body !== 'string' ||
+  if (!peer || !Number.isFinite(timestamp) ||
       typeof message.wamid !== 'string' || !/^wamid\.\S+$/.test(message.wamid)) return [400, 'invalid event'];
+  let text = null;
+  let media = null;
+  if (isText) {
+    if (typeof message.text?.body !== 'string') return [400, 'invalid event'];
+    text = message.text.body;
+  } else {
+    // Supported YCloud media shape: message[type] carries an https link.
+    // Other media shapes stay ignored like before (acknowledged, not stored).
+    media = mediaRef(message);
+    if (!media) return [200, 'EVENT_RECEIVED'];
+  }
   // Only acknowledge once SQLite accepts the write (including a duplicate).
   const saved = store?.saveMessage({
     messageId: message.wamid, waId: peer, conversationId: peer,
     direction: isInbound ? 'in' : 'out', origin: isInbound ? 'customer' : 'app',
-    timestamp: Math.floor(timestamp / 1000), type: 'text', text: message.text.body,
+    timestamp: Math.floor(timestamp / 1000), type: message.type, text,
+    mediaId: media?.mediaId ?? null, media,
+    queueMedia: Boolean(isInbound && event.type === LIVE_INBOUND && media),
   });
   return saved ? [200, 'EVENT_RECEIVED'] : [503, 'store unavailable'];
 }

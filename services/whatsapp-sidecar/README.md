@@ -14,12 +14,20 @@ be re-added as a small change if the user ever asks.
 
 ## Quick Path
 
-1. Provision `whatsapp-secrets/` (mode `600`, owner `jmon`), only these two:
+1. Provision `whatsapp-secrets/` (mode `600`, owner `jmon`):
    - `app-secret` — App Secret (webhook signature verification)
    - `verify-token` — any random string you choose (webhook verification)
+   - `system-user-token` — optional Meta system-user token, read at runtime by
+     `whatsapp-media-worker` to download received Meta media
+   - `ycloud-api-key` — optional YCloud API key, read at runtime by
+     `whatsapp-media-worker` to download received YCloud media (the
+     `ycloud-signing-secret` is never used as this key; missing file leaves
+     YCloud attachment jobs `unavailable`)
 2. `docker compose -f docker-compose2.yml build whatsapp-sidecar`.
-3. `docker compose -f docker-compose2.yml up -d whatsapp-sidecar`.
+3. `docker compose -f docker-compose2.yml up -d --no-deps whatsapp-sidecar`.
 4. Probe: `curl http://127.0.0.1:18792/healthz` → `ok`.
+5. Optional local media archive + transcription worker (see below):
+   `docker compose -f docker-compose2.yml up -d --no-deps whatsapp-media-worker`.
 
 ## Coexistence — MANDATORY setup, never Full Migration
 
@@ -93,11 +101,17 @@ Subscribe to the [YCloud events](https://nndocs.ycloud.com/reference/webhook-eve
 `whatsapp.inbound_message.received`, `whatsapp.smb.message.echoes`, and
 `whatsapp.smb.history`. The adapter verifies `YCloud-Signature` over the raw body
 (five-minute timestamp tolerance), then checks the WABA and business number.
-It imports individual text messages with phone-number participants only;
-groups and attachments are not imported. `wamid` deduplicates live and history
-messages, and `sendTime` preserves message time at second precision. HTTP 200
-follows a successful write or an existing duplicate for supported messages;
-a failed write returns 503 for provider retry.
+It imports individual text messages with phone-number participants only.
+Groups and unknown message types are acknowledged (`200 EVENT_RECEIVED`) and
+ignored. Supported inbound media shape is limited to `image`, `video`,
+`document`, `audio` or `sticker` where `message[type]` is an object with a
+non-empty string `link` (and optional `id`, `mimeType`/`mime_type`, `filename`,
+`sha256`); other media shapes are still acknowledged and ignored. `wamid`
+deduplicates live and history messages, and `sendTime` preserves message time
+at second precision. HTTP 200 follows a successful write or an existing
+duplicate for supported messages; a failed write returns 503 for provider
+retry. Only a live `whatsapp.inbound_message.received` media message enqueues an
+attachment job; echoes and history media are stored but never queued.
 
 Before an approved live onboarding, configure the history event **before**
 scanning the Coexistence QR. WhatsApp Business asks the operator whether to
@@ -133,6 +147,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST "http://127.0.0.1:18792/webhook
 | Webhook GET challenge (exact verify token) + POST HMAC-SHA256 signature check; unsigned/tampered → 401 | Logging tokens, recipients, message bodies, API error bodies |
 | Secrets read at boot from `/run/secrets/whatsapp-sidecar/{app-secret,verify-token}` (mode `600`, read-only) | Credentials in `.env`, compose, state, workspace, gateway, or Engram |
 | Reading the stored record through the private MCP listener (`MCP_PORT` 3001, `POST /mcp` only, not published) | Reaching MCP through the public port or the Funnel — the public listener answers plain `404` on `/mcp`, POST included |
+| Separate `whatsapp-media-worker`: reading media download credentials at runtime, downloading allowlisted provider media into `whatsapp-state/attachments`, local Whisper transcription | Sending messages, sending audio to model providers, using the signing secret as the YCloud API key, logging URLs/tokens/content, or writing outside the attachments base |
 
 Without the two configured secrets the server boots (`healthz` 200) and the
 MCP surface stays fail-closed (spec S4): the server initializes,
@@ -155,9 +170,84 @@ registered (initialize works) so the gateway keeps the connection green.
 | Health | `GET /healthz` → `200 ok` (compose healthcheck) |
 | Public listener | `GET /healthz`, `GET /webhook` (challenge), `POST /webhook` (signed events); everything else, `/mcp` included, plain `404` |
 | Private MCP listener | `POST /mcp` only (stateless StreamableHTTP); every other path and method, `404` |
-| Persistence | SQLite (`node:sqlite`, WAL) at `./whatsapp-state/whatsapp.db`; messages keyed by `message_id`, statuses updated in place |
+| Persistence | SQLite (`node:sqlite`, WAL) at `./whatsapp-state/whatsapp.db`; messages keyed by `message_id`, statuses updated in place; additive `attachment_jobs` and `message_transcripts` tables for the worker |
 | Mounts | `./whatsapp-secrets:/run/secrets/whatsapp-sidecar:ro`, `./whatsapp-state:/var/lib/whatsapp` |
 | Env | `PORT` (3000, public listener), `MCP_PORT` (3001, private MCP listener) |
+
+## Attachments and local transcription
+
+`whatsapp-media-worker` is a separate compose service (`openclaw-gentle-ai:4.2.0`)
+with its own non-root, read-only container. It is the only component that
+downloads received media; the receiver still never sends and has no send path.
+It never sends audio or text to any model provider or third party.
+
+- **Host folder:** archived media lives in
+  `/home/jmon/openclaw/whatsapp-state/attachments/` (inside the container
+  `/var/lib/whatsapp/attachments`), stored on the first attempt as
+  `YYYY/MM/<safe-message-id>.<ext>` (retries use
+  `<safe-message-id>.retry-<n>.<ext>` so a stale attempt cannot overwrite the
+  reclaimed attempt's file) with relative path, validated MIME type, size,
+  SHA-256 and sanitized original filename recorded in SQLite. Message ids are
+  injectively percent-encoded outside `[A-Za-z0-9._-]` (long ids add a short
+  SHA-256 suffix), so distinct provider ids can never collide on disk. Files are
+  written to a temporary file in the same directory and atomically renamed;
+  traversal/symlink targets are rejected and files are mode `0640`.
+- **Meta downloads:** `GET https://graph.facebook.com/v23.0/<digits>` with
+  `Authorization: Bearer` from the runtime-read `system-user-token` secret.
+  The returned URL must be HTTPS on `lookaside.fbsbx.com` (or an exact
+  `*.fbcdn.net` / `*.facebook.com` host); redirects are re-checked, the stream
+  is capped (default 100 MiB, no partial file on overflow), and metadata
+  MIME/filename/SHA-256 win only after validation.
+- **YCloud downloads:** only with the optional `ycloud-api-key` secret file;
+  the link must be HTTPS on `api.ycloud.com` and is fetched with `X-API-Key`.
+  Without that file, YCloud jobs are marked `unavailable`; the signing secret
+  is never used as an API key.
+- **Statuses and leases:** attachment jobs use fixed statuses `pending`,
+  `downloading`, `downloaded`, `unavailable`, `failed`; transcripts use
+  `pending`, `transcribing`, `completed`, `failed`. Claims return a unique
+  lease nonce and terminal updates are fenced on status plus that nonce, so a
+  stale worker can never overwrite a reclaimed job/transcript (it removes only
+  its own orphan attempt file). Transient download/stream/timeout/network
+  failures retry a bounded number of times with a bounded `next_attempt_at`;
+  bad media type/data and checksum mismatches stay permanent `failed`; missing
+  credentials are `unavailable` and are requeued once the optional secret file
+  appears (no polling loop while it is absent). The receiver SQLite connection
+  uses `busy_timeout = 5000` so a valid concurrent worker `BEGIN IMMEDIATE`
+  waits instead of dropping a webhook write.
+- **Local transcription:** after an audio attachment is downloaded, a
+  transcript row becomes `pending`; the worker spawns the existing local
+  Python venv and `transcribe.py` with an absolute temporary audio file path and
+  `HF_HOME` pointing at the existing read-only model cache
+  (`/home/node/.openclaw/local-tools/hf-cache`). `HF_HUB_OFFLINE=1` prevents
+  model downloads, and the child process timeout, stdout cap and non-zero exit
+  map to `failed` with generic error codes. The configured model name
+  (`WHATSAPP_WHISPER_MODEL`, default `small`) is stored with the transcript;
+  the existing `transcribe.py` currently uses `small`, so configure a matching
+  model name/cache when changing it. Prerequisite: the existing
+  `state/local-tools/whisper-venv` and cached faster-whisper model from the
+  gateway docs (`docs/current-state.md`).
+- **Logs/privacy:** jobs log only generic event/status/error-code fields — no
+  URLs, tokens, filenames, message text, transcripts or media bytes. Media
+  bytes stay on this host; the MCP tool exposes only the relative attachment
+  path, status, original filename and transcript text.
+- **Build/start only the worker:** the worker image is the existing
+  `openclaw-gentle-ai:4.2.0` image (no receiver image rebuild needed for worker
+  script changes because `media-worker.js` and `services/transcribe.py` are
+  mounted read-only). Use:
+  `docker compose -f docker-compose2.yml up -d --no-deps whatsapp-media-worker`.
+  Rebuild/recreate the receiver separately only when its image changes. Never
+  run a full `docker compose up`.
+
+Worker environment (compose defaults): `WHATSAPP_DB_PATH`
+`/var/lib/whatsapp/whatsapp.db`, `WHATSAPP_ATTACHMENTS_DIR`
+`/var/lib/whatsapp/attachments`, `WHATSAPP_SECRETS_DIR`
+`/run/secrets/whatsapp-sidecar`, `WHATSAPP_TRANSCRIBE_PYTHON`
+`/home/node/.openclaw/local-tools/whisper-venv/bin/python`,
+`WHATSAPP_TRANSCRIBE_SCRIPT` `/app/transcribe.py`, `WHATSAPP_HF_HOME`
+`/home/node/.openclaw/local-tools/hf-cache`, `WHATSAPP_WHISPER_MODEL` `small`.
+The compose service mounts only `./whatsapp-state` (rw), `./whatsapp-secrets`
+(ro), `./state/local-tools` (ro), the worker script and `transcribe.py` (ro);
+it publishes no ports.
 
 ## Tools
 
@@ -217,8 +307,11 @@ One read-only tool. The sidecar still never sends.
   next local midnight, so adjacent local days do not overlap or leave a gap.
 - Only these fields leave the sidecar: `message_id`, `conversation_id`,
   `direction` (`in`/`out`), `origin` (`customer`/`app`/`api`),
-  `timestamp`, `type`, `text`, `status`. No `wa_id` (it duplicates
-  `conversation_id`), no `media_id` (nothing can fetch media), no secrets.
+  `timestamp`, `type`, `text`, `status`, plus additive `transcript`,
+  `transcript_status`, `attachment_path` (relative to the whatsapp-state
+  volume), `attachment_status` and `original_name` (each `null` when absent).
+  No `wa_id` (it duplicates `conversation_id`), no `media_id`, no provider
+  URL, no secrets.
 - Read-only, no backfill: the tool reads only rows already stored from
   webhook/Coexistence history events. It cannot ask Meta or YCloud for older
   chats, and there is no send capability.
@@ -272,8 +365,11 @@ because the read surface no longer lives on the public listener.
   and the shared chat history from `value.history[].threads[].messages` when
   Meta delivers those events.
 - `whatsapp_list_messages` supports exact-conversation date windows and
-  keyset cursor paging over stored rows. Search and attachment fetching are
-  not built yet; it cannot request historical backfill from either provider.
+  keyset cursor paging over stored rows. There is no search tool and no
+  historical backfill from either provider; received attachments are archived
+  locally by `whatsapp-media-worker` into
+  `/home/jmon/openclaw/whatsapp-state/attachments/` and exposed by relative path
+  (`attachment_path`) and transcript text only when available.
 - WhatsApp reply-to/quote context (`context.id` in Meta's payload) is not
   persisted: one row per message, grouped by `conversation_id` and timestamped
   by its own `timestamp` only. Timeline order is chronology, not proof of an

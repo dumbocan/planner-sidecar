@@ -5,16 +5,32 @@
 // and unknown fields are tolerated without crashing (respond-then-process
 // is wired in server.js).
 
+const MEDIA_TYPES = ['image', 'video', 'document', 'audio', 'sticker'];
+
 function firstMediaId(entry) {
-  for (const key of ['image', 'video', 'document', 'audio', 'sticker', 'location', 'contacts']) {
+  for (const key of [...MEDIA_TYPES, 'location', 'contacts']) {
     if (entry[key]?.id) return entry[key].id;
   }
   return null;
 }
 
-function toRecord(message, { direction, origin, threadId }) {
+function mediaRef(entry) {
+  const key = MEDIA_TYPES.includes(entry.type) ? entry.type : MEDIA_TYPES.find((type) => entry[type]?.id);
+  const media = key ? entry[key] : null;
+  if (!media || typeof media !== 'object' || typeof media.id !== 'string' || media.id.length === 0) return null;
+  return {
+    provider: 'meta',
+    mediaId: media.id,
+    mimeType: typeof media.mime_type === 'string' ? media.mime_type : null,
+    filename: typeof media.filename === 'string' ? media.filename : null,
+    sha256: typeof media.sha256 === 'string' ? media.sha256 : null,
+  };
+}
+
+function toRecord(message, { direction, origin, threadId, queueMedia = false }) {
   // History may omit "to"; the thread still identifies the other party.
   const waId = (direction === 'out' ? message.to ?? threadId : message.from) ?? 'unknown';
+  const media = mediaRef(message);
   return {
     messageId: message.id ?? null,
     waId,
@@ -26,6 +42,8 @@ function toRecord(message, { direction, origin, threadId }) {
     mediaId: firstMediaId(message),
     conversationId: waId,
     status: 'received',
+    media,
+    queueMedia: Boolean(queueMedia && media && direction === 'in' && origin === 'customer'),
   };
 }
 
@@ -37,7 +55,7 @@ export function processWebhookPayload(payload, store) {
       const value = change.value ?? {};
       // a) inbound customer messages
       for (const message of value.messages ?? []) {
-        store.saveMessage(toRecord(message, { direction: 'in', origin: 'customer' }));
+        store.saveMessage(toRecord(message, { direction: 'in', origin: 'customer', queueMedia: true }));
         saved += 1;
       }
       // b) echoes of messages the human sends from the WhatsApp Business app
