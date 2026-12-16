@@ -193,7 +193,7 @@ test('whatsapp_list_messages groups one participant, newest first, read-only', a
   const tools = (await rpc(sidecar, 'tools/list')).body.result.tools;
   assert.deepEqual(tools.map((tool) => tool.name), ['whatsapp_list_messages']);
   assert.equal(tools[0].annotations.readOnlyHint, true);
-  assert.deepEqual(Object.keys(tools[0].inputSchema.properties).sort(), ['conversation_id', 'limit']);
+  assert.deepEqual(Object.keys(tools[0].inputSchema.properties).sort(), ['conversation_id', 'cursor', 'from', 'limit', 'to']);
 
   // Processing runs after the 200, so poll through the public tool surface.
   let page;
@@ -226,6 +226,9 @@ test('whatsapp_list_messages groups one participant, newest first, read-only', a
   assert.deepEqual((await callTool(sidecar, { conversation_id: '34999999999' })).payload, { messages: [] });
   // Bounded page; out-of-range input is rejected instead of clamped.
   assert.deepEqual((await callTool(sidecar, { limit: 1 })).payload.messages.map((message) => message.message_id), ['wamid.g3']);
+  // Legacy unfiltered calls keep the exact old output shape: no cursor that
+  // could not be continued without a conversation_id.
+  assert.deepEqual((await callTool(sidecar, { limit: 1 })).payload, { messages: [page.messages[0]] });
   assert.equal((await callTool(sidecar, { limit: 51 })).isError, true);
   assert.equal((await callTool(sidecar, { conversation_id: '' })).isError, true);
 
@@ -233,6 +236,128 @@ test('whatsapp_list_messages groups one participant, newest first, read-only', a
   const db = new DatabaseSync(sidecar.dbFile, { readOnly: true });
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 3);
   assert.equal(db.prepare("SELECT status FROM messages WHERE message_id = 'wamid.g1'").get().status, 'delivered');
+  db.close();
+});
+
+test('whatsapp_list_messages pages one conversation by date window and keyset cursor', async () => {
+  const sidecar = boot({ port: 18811, mcpPort: 18812, dbFile: join(dbDir, 'paged.db') });
+  await ready(sidecar);
+  const pagedPeer = '34655111001';
+  const otherPeer = '34655111002';
+  // 2026-03-29 is a 23-hour Atlantic/Canary DST day: local midnight is
+  // 00:00 UTC and the next local midnight is 23:00 UTC.
+  const dayStart = 1774742400;
+  const dayEnd = 1774825200;
+  const pagedSpecs = [
+    { id: 'wamid.p.before', timestamp: dayStart - 1 },
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `wamid.p.a${String(i + 1).padStart(2, '0')}`, timestamp: dayStart,
+    })),
+    ...Array.from({ length: 12 }, (_, i) => ({
+      id: `wamid.p.b${String(i + 1).padStart(2, '0')}`, timestamp: dayStart + 3600,
+    })),
+    { id: 'wamid.p.after', timestamp: dayEnd },
+  ];
+  const pagedMessages = pagedSpecs.map((message, index) => ({
+    ...message,
+    direction: index % 2 === 0 ? 'in' : 'out',
+    origin: index % 2 === 0 ? 'customer' : 'app',
+  }));
+  const expected = [...pagedMessages].sort((a, b) => b.timestamp - a.timestamp
+    || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+
+  const body = JSON.stringify({
+    object: 'whatsapp_business_account',
+    entry: [{
+      changes: [
+        { field: 'messages', value: { messages: [
+          ...pagedMessages.filter((message) => message.direction === 'in').map((message) => ({
+            from: pagedPeer, id: message.id, timestamp: String(message.timestamp), type: 'text', text: { body: `Synthetic ${message.id}` },
+          })),
+          { from: otherPeer, id: 'wamid.o1', timestamp: String(dayStart + 30), type: 'text', text: { body: 'Synthetic other inbound' } },
+        ] } },
+        { field: 'smb_message_echoes', value: { message_echoes: [
+          ...pagedMessages.filter((message) => message.direction === 'out').map((message) => ({
+            from: BUSINESS, to: pagedPeer, id: message.id, timestamp: String(message.timestamp), type: 'text', text: { body: `Synthetic ${message.id}` },
+          })),
+          { from: BUSINESS, to: otherPeer, id: 'wamid.o2', timestamp: String(dayStart + 40), type: 'text', text: { body: 'Synthetic other echo' } },
+        ] } },
+      ],
+    }],
+  });
+  const accepted = await fetch(`${sidecar.publicBase}/webhook`, {
+    method: 'POST',
+    body,
+    headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(body) },
+  });
+  assert.equal(accepted.status, 200);
+  let stored;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    stored = (await callTool(sidecar, { conversation_id: pagedPeer, limit: 50 })).payload;
+    if (stored?.messages.length === pagedSpecs.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(stored?.messages.length, pagedSpecs.length);
+  assert.deepEqual(Object.keys(stored), ['messages']);
+
+  // Default page is 20; the tied-timestamp group crosses the page boundary.
+  const firstDefault = await callTool(sidecar, { conversation_id: pagedPeer });
+  assert.deepEqual(firstDefault.payload.messages, expected.slice(0, 20).map((message) => ({
+    message_id: message.id, conversation_id: pagedPeer, direction: message.direction,
+    origin: message.origin, timestamp: message.timestamp, type: 'text',
+    text: `Synthetic ${message.id}`, status: 'received',
+  })));
+  assert.equal(typeof firstDefault.payload.next_cursor, 'string');
+  const secondDefault = await callTool(sidecar, { conversation_id: pagedPeer, cursor: firstDefault.payload.next_cursor });
+  assert.deepEqual(secondDefault.payload.messages.map((message) => message.message_id), expected.slice(20).map((message) => message.id));
+  assert.equal('next_cursor' in secondDefault.payload, false);
+
+  // Small pages walk all rows in order with no duplicates or gaps.
+  const walked = [];
+  let cursor;
+  let pages = 0;
+  do {
+    const page = await callTool(sidecar, { conversation_id: pagedPeer, limit: 7, ...(cursor ? { cursor } : {}) });
+    assert.equal(page.isError, false);
+    walked.push(...page.payload.messages.map((message) => message.message_id));
+    cursor = page.payload.next_cursor;
+    pages += 1;
+    if (!cursor) assert.deepEqual(Object.keys(page.payload), ['messages']);
+  } while (cursor);
+  assert.equal(pages, 4);
+  assert.deepEqual(walked, expected.map((message) => message.id));
+  assert.equal(new Set(walked).size, walked.length);
+
+  // [from, to): exact start is included, exact end and prior second excluded.
+  const dayExpected = expected.filter((message) => message.timestamp >= dayStart && message.timestamp < dayEnd);
+  const dayFirst = await callTool(sidecar, { conversation_id: pagedPeer, from: dayStart, to: dayEnd });
+  assert.equal(dayFirst.isError, false);
+  assert.deepEqual(dayFirst.payload.messages.map((message) => message.message_id), dayExpected.slice(0, 20).map((message) => message.id));
+  assert.equal(typeof dayFirst.payload.next_cursor, 'string');
+  const daySecond = await callTool(sidecar, { conversation_id: pagedPeer, from: dayStart, to: dayEnd, cursor: dayFirst.payload.next_cursor });
+  const dayIds = [...dayFirst.payload.messages, ...daySecond.payload.messages].map((message) => message.message_id);
+  assert.deepEqual(dayIds, dayExpected.map((message) => message.id));
+  assert.ok(dayIds.includes('wamid.p.a01'));
+  assert.ok(!dayIds.includes('wamid.p.before'));
+  assert.ok(!dayIds.includes('wamid.p.after'));
+  assert.equal('next_cursor' in daySecond.payload, false);
+  assert.deepEqual(
+    (await callTool(sidecar, { conversation_id: otherPeer })).payload.messages.map((message) => message.message_id),
+    ['wamid.o2', 'wamid.o1'],
+  );
+
+  const missingConversation = await callTool(sidecar, { from: dayStart });
+  assert.equal(missingConversation.isError, true);
+  assert.equal(missingConversation.text, 'conversation_id is required for date filters and pagination.');
+  const inverted = await callTool(sidecar, { conversation_id: pagedPeer, from: dayEnd, to: dayStart });
+  assert.equal(inverted.isError, true);
+  assert.equal(inverted.text, 'from must be less than to.');
+  const badCursor = await callTool(sidecar, { conversation_id: pagedPeer, cursor: 'not-a-cursor' });
+  assert.equal(badCursor.isError, true);
+  assert.equal(badCursor.text, 'Invalid cursor.');
+
+  const db = new DatabaseSync(sidecar.dbFile, { readOnly: true });
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, pagedSpecs.length + 2);
   db.close();
 });
 

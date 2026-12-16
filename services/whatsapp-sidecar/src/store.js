@@ -33,16 +33,6 @@ export function openStore(dbPath, { logger = console } = {}) {
     ON CONFLICT(message_id) DO NOTHING
   `);
   const updateStatus = db.prepare('UPDATE messages SET status = ? WHERE message_id = ?');
-  // Read surface for the private MCP tool (spec S11): newest first, with a
-  // message_id tiebreak so equal timestamps page deterministically. The NULL
-  // guard keeps one prepared statement for the filtered and unfiltered page.
-  const listPage = db.prepare(`
-    SELECT message_id, conversation_id, direction, origin, timestamp, type, text, status
-    FROM messages
-    WHERE ? IS NULL OR conversation_id = ?
-    ORDER BY timestamp DESC, message_id DESC
-    LIMIT ?
-  `);
 
   function saveMessage(record) {
     try {
@@ -68,8 +58,40 @@ export function openStore(dbPath, { logger = console } = {}) {
 
   // Column list is the caller-visible contract: no wa_id (identical to
   // conversation_id), no media_id (nothing can fetch media).
-  function listMessages({ conversationId = null, limit }) {
-    return listPage.all(conversationId, conversationId, limit);
+  function listMessages({ conversationId = null, from = null, to = null, cursor = null, limit }) {
+    const clauses = [];
+    const params = [];
+    if (conversationId !== null) {
+      clauses.push('conversation_id = ?');
+      params.push(conversationId);
+    }
+    if (from !== null) {
+      clauses.push('timestamp >= ?');
+      params.push(from);
+    }
+    if (to !== null) {
+      clauses.push('timestamp < ?');
+      params.push(to);
+    }
+    if (cursor !== null) {
+      // Keyset after (timestamp DESC, message_id DESC). SQLite sorts NULL
+      // timestamps last, so a non-NULL cursor still lets them through next.
+      if (cursor.timestamp === null) {
+        clauses.push('(timestamp IS NULL AND message_id < ?)');
+        params.push(cursor.messageId);
+      } else {
+        clauses.push('(timestamp < ? OR (timestamp = ? AND message_id < ?) OR timestamp IS NULL)');
+        params.push(cursor.timestamp, cursor.timestamp, cursor.messageId);
+      }
+    }
+    const where = clauses.length === 0 ? '' : `WHERE ${clauses.join(' AND ')}`;
+    return db.prepare(`
+      SELECT message_id, conversation_id, direction, origin, timestamp, type, text, status
+      FROM messages
+      ${where}
+      ORDER BY timestamp DESC, message_id DESC
+      LIMIT ?
+    `).all(...params, limit);
   }
 
   return { db, saveMessage, applyStatus, listMessages };
