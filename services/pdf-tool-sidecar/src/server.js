@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -59,19 +59,58 @@ function failureEnvelope(tool, error, extra = {}) {
   };
 }
 
+const DEFAULT_WORKSPACE_ROOT = "/home/node/.openclaw/workspace";
+const DEFAULT_ATTACHMENTS_ROOT = "/home/node/.openclaw/attachments";
+
 function resolveWorkspaceRoot(value) {
-  return path.resolve(value || process.env.WORKSPACE_ROOT || "/home/node/.openclaw/workspace");
+  return path.resolve(value || process.env.WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT);
 }
 
-function assertInsideWorkspace(workspaceRoot, targetPath) {
-  const resolved = path.resolve(targetPath);
-  const relative = path.relative(workspaceRoot, resolved);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    const error = new Error("Path is outside the workspace");
-    error.status = 400;
-    throw error;
+function resolveAttachmentsRoot(value) {
+  return path.resolve(value || process.env.ATTACHMENTS_ROOT || DEFAULT_ATTACHMENTS_ROOT);
+}
+
+function isInsideRoot(root, targetPath) {
+  const relative = path.relative(root, targetPath);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function pathOutsideError() {
+  const error = new Error("Path is outside the workspace");
+  error.status = 400;
+  return error;
+}
+
+async function resolveAllowedPath({ workspaceRoot, attachmentsRoot, inputPath }) {
+  const roots = [...new Set([path.resolve(workspaceRoot), path.resolve(attachmentsRoot)])];
+  const isAbsoluteInput = path.isAbsolute(inputPath);
+  const resolved = isAbsoluteInput
+    ? path.resolve(inputPath)
+    : path.resolve(attachmentsRoot, inputPath);
+
+  // Relative inputs (bare attachment filenames) stay pinned to the attachments root;
+  // absolute inputs may target either allowed root, but never anywhere else.
+  if (isAbsoluteInput) {
+    if (!roots.some((root) => isInsideRoot(root, resolved))) throw pathOutsideError();
+  } else if (!isInsideRoot(path.resolve(attachmentsRoot), resolved)) {
+    throw pathOutsideError();
   }
-  return resolved;
+
+  // Canonicalize to reject symlinks inside an allowed root that point outside it.
+  const canonicalTarget = await realpath(resolved);
+  const canonicalRoots = await Promise.all(
+    roots.map(async (root) => {
+      try {
+        return await realpath(root);
+      } catch {
+        return root;
+      }
+    }),
+  );
+  if (!canonicalRoots.some((root) => isInsideRoot(root, canonicalTarget))) {
+    throw pathOutsideError();
+  }
+  return canonicalTarget;
 }
 
 function decodeBase64Pdf(data) {
@@ -202,6 +241,7 @@ async function callLlm({ apiKey, prompt, maxTokens, fetchImpl }) {
 
 export async function createServiceTools({
   workspaceRoot = resolveWorkspaceRoot(),
+  attachmentsRoot = resolveAttachmentsRoot(),
   extractText = extractTextFromPdf,
   fetchImpl = globalThis.fetch,
   llmApiKey = process.env.MINIMAX_API_KEY || "",
@@ -214,7 +254,11 @@ export async function createServiceTools({
           error.status = 400;
           throw error;
         }
-        const resolved = assertInsideWorkspace(workspaceRoot, pathValue);
+        const resolved = await resolveAllowedPath({
+          workspaceRoot,
+          attachmentsRoot,
+          inputPath: pathValue,
+        });
         const buffer = await readPdfFromPath(resolved);
         const extraction = await extractText(buffer, {
           maxPages: maxPages ?? HARD_MAX_PAGES,
@@ -255,7 +299,11 @@ export async function createServiceTools({
           error.status = 400;
           throw error;
         }
-        const resolved = assertInsideWorkspace(workspaceRoot, pathValue);
+        const resolved = await resolveAllowedPath({
+          workspaceRoot,
+          attachmentsRoot,
+          inputPath: pathValue,
+        });
         const buffer = await readPdfFromPath(resolved);
         const extraction = await extractText(buffer, { maxPages: HARD_MAX_PAGES, maxChars: DEFAULT_MAX_CHARS });
         const text = typeof extraction?.text === "string" ? extraction.text : "";
@@ -302,8 +350,9 @@ function createMcpServer(toolsPromise) {
     "extract_pdf_from_path",
     {
       description:
-        "Extract text, invoice fields, and tabular line items from a PDF inside the sidecar workspace. " +
-        "Path must be absolute and inside /home/node/.openclaw/workspace. Returns plain text and a " +
+        "Extract text, invoice fields, and tabular line items from a PDF inside the sidecar workspace " +
+        "or attachments root. Absolute paths must stay inside /home/node/.openclaw/workspace or " +
+        "ATTACHMENTS_ROOT; bare filenames resolve under ATTACHMENTS_ROOT. Returns plain text and a " +
         "heuristic Mercadona line item array; non-tabular PDFs return parser: 'plain-text' with empty lineItems.",
       inputSchema: z.object({
         path: z.string().min(1).max(4096),
