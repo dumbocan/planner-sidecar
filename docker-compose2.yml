@@ -1,5 +1,5 @@
 x-openclaw-gentle-ai: &openclaw-gentle-ai
-  image: openclaw-gentle-ai:4.2.0
+  image: openclaw-gentle-ai:5.3.1
   build:
     context: ./docker/gentle-ai
 
@@ -8,6 +8,8 @@ services:
     <<: *openclaw-gentle-ai
     env_file:
       - path: .env
+        required: false
+      - path: ./state/nan-secrets/nan.env
         required: false
     environment:
       HOME: /home/node
@@ -344,7 +346,7 @@ services:
     # Separate non-root read-only container: no ports, no send path, no audio
     # to any model provider. Reuses the gateway image and mounts only state,
     # secrets, local transcription tools and its two read-only scripts.
-    image: openclaw-gentle-ai:4.2.0
+    image: openclaw-gentle-ai:5.3.1
     user: "1000:1000"
     working_dir: /app
     read_only: true
@@ -360,7 +362,7 @@ services:
       WHATSAPP_DB_PATH: /var/lib/whatsapp/whatsapp.db
       WHATSAPP_ATTACHMENTS_DIR: /var/lib/whatsapp/attachments
       WHATSAPP_SECRETS_DIR: /run/secrets/whatsapp-sidecar
-      WHATSAPP_TRANSCRIBE_PYTHON: /home/node/.openclaw/local-tools/whisper-venv/bin/python
+      WHATSAPP_TRANSCRIBE_PYTHON: /home/node/.openclaw/local-tools/whisper-venv-313/bin/python
       WHATSAPP_TRANSCRIBE_SCRIPT: /app/transcribe.py
       WHATSAPP_HF_HOME: /home/node/.openclaw/local-tools/hf-cache
       WHATSAPP_WHISPER_MODEL: small
@@ -489,9 +491,12 @@ services:
       MINIMAX_BASE_URL: ${MINIMAX_BASE_URL:-https://api.minimax.io/v1}
       MINIMAX_MODEL: ${MINIMAX_MODEL:-MiniMax-M3}
       WORKSPACE_ROOT: /home/node/.openclaw/workspace
+      ATTACHMENTS_ROOT: /home/node/.openclaw/attachments
       AUTH_TOKEN: ${AUTH_TOKEN:-}
     volumes:
       - "${OPENCLAW_WORKSPACE_DIR:-${HOME:-/tmp}/.openclaw/workspace}:/home/node/.openclaw/workspace:rw"
+      # WhatsApp stored attachments are read-only for the PDF sidecar.
+      - "./whatsapp-state/attachments:/home/node/.openclaw/attachments:ro"
     healthcheck:
       test:
         [

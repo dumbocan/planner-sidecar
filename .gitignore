@@ -329,3 +329,6 @@ state/openclaw.json
 
 # Internal ODD task notes: never commit (public repository).
 odd/
+
+# NaN provider key for the gateway (never commit)
+state/nan-secrets/
