@@ -44,6 +44,7 @@ export const TOOL_NAMES = [
   'calendar_delete_event',
   'contacts_search',
   'contacts_get',
+  'contacts_match_phone',
   'contacts_create',
   'contacts_update',
 ];
@@ -76,6 +77,7 @@ const MAX_CONTACT_QUERY_CHARS = 500;
 const MAX_CONTACT_READ_MASK_CHARS = 1024;
 const MAX_CONTACT_PERSON_FIELDS_CHARS = 1024;
 const MAX_CONTACT_ETAG_CHARS = 256;
+const CONTACT_MATCH_PAGE_SIZE = 30;
 
 const MAX_PDF_BYTES = 12 * 1024 * 1024;
 const MAX_PDF_TEXT_CHARS = 80_000;
@@ -280,6 +282,26 @@ function validateContactPersonFields(value) {
     throw new Error(`personFields must be a string of 1 to ${MAX_CONTACT_PERSON_FIELDS_CHARS} characters`);
   }
   return value;
+}
+
+// Conversation numbers are full international numbers: digits-only WhatsApp IDs
+// or E.164 with a leading "+". No local/country-code guessing.
+function normalizeConversationNumber(value) {
+  if (typeof value !== 'string' || !/^\+?[1-9][0-9]{1,14}$/.test(value)) {
+    throw new Error('phoneNumber must be a full international number (E.164 with optional "+", or digits-only WhatsApp ID)');
+  }
+  return value.replace(/^\+/, '');
+}
+
+// Only explicit international contact numbers are comparable; local or malformed
+// entries return null instead of an inferred country-code match.
+function normalizeInternationalContactPhone(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('+')) return null;
+  const compact = trimmed.replace(/[\s().-]/g, '');
+  if (!/^\+[1-9][0-9]{1,14}$/.test(compact)) return null;
+  return compact.slice(1);
 }
 
 function validateContactEtag(value) {
@@ -685,6 +707,44 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
         personFields: personFieldsValue ?? 'names,emailAddresses,phoneNumbers,organizations,urls',
       });
       return normalizeContact(response.data);
+    },
+
+    async contactsMatchPhone({ name, phoneNumber, account }) {
+      const resolvedAccount = account ?? WRITE_ACCOUNT;
+      if (resolvedAccount !== WRITE_ACCOUNT) {
+        throw new Error('contact matching requires the laia account');
+      }
+      if (typeof name !== 'string' || !name.trim() || name.length > MAX_CONTACT_DISPLAY_CHARS) {
+        throw new Error(`name must be a non-empty string of at most ${MAX_CONTACT_DISPLAY_CHARS} characters`);
+      }
+      const targetDigits = normalizeConversationNumber(phoneNumber);
+      const { people } = resolveClients(accounts, resolvedAccount);
+      // Search by the candidate name only; never transmit the conversation number.
+      const response = await people.people.searchContacts({
+        query: name.trim(),
+        pageSize: CONTACT_MATCH_PAGE_SIZE,
+        readMask: 'phoneNumbers',
+      });
+      const results = response?.data?.results ?? [];
+      if (response?.data?.nextPageToken || results.length >= CONTACT_MATCH_PAGE_SIZE) {
+        throw new Error('contact search results are incomplete; refusing to report a match');
+      }
+      const matchingContacts = new Set();
+      for (const [index, entry] of results.entries()) {
+        const person = entry?.person;
+        const matches = (person?.phoneNumbers ?? []).some(
+          (phone) => normalizeInternationalContactPhone(phone?.value) === targetDigits,
+        );
+        if (!matches) continue;
+        matchingContacts.add(
+          typeof person?.resourceName === 'string' && person.resourceName.length > 0
+            ? person.resourceName
+            : `missing-resource-${index}`,
+        );
+      }
+      if (matchingContacts.size === 0) return { result: 'none' };
+      if (matchingContacts.size === 1) return { result: 'unique' };
+      return { result: 'multiple' };
     },
 
     async contactsCreate({ givenName, familyName, displayName, emailAddresses, phoneNumbers, organization, account }) {

@@ -1,6 +1,6 @@
 # Google Read-Only Sidecar
 
-Local Google intake that exposes eleven MCP tools to OpenClaw. Two Google
+Local Google intake that exposes thirteen MCP tools to OpenClaw. Two Google
 accounts (`laia`, `personal`) with `gmail.readonly` + `calendar.freebusy`
 plus per-slot calendar event scopes (`calendar.events` for `laia`,
 `calendar.events.readonly` for `personal`) and per-slot contact scopes
@@ -74,6 +74,7 @@ forbidden by `validateGrantedScopes`.
 | `calendar_delete_event` | `calendarId`, `eventId`, `account` | `{deleted: true, calendarId, eventId}` | `account` must be `laia`. Defense-in-depth runtime guard; API rejects at token layer. No event payload, nothing to redact. |
 | `contacts_search` | `query` (1..500), `maxResults` (default 25, max 100), `readMask?`, `account` | `{query, count, contacts[]}` | Returns sanitized name fields, emails, phones, organization. Both accounts; `personal` returns whatever the shared label exposes. `displayName` 256, `givenName`/`familyName` 128, `emailAddresses[*].value` 256, `phoneNumbers[*].value` 32, `organization` 256, `urls[*].value` 256. URLs, emails, phones → redaction placeholders. |
 | `contacts_get` | `resourceName` (`people/...`, 1..1024), `personFields?`, `account` | normalized contact | One contact by resourceName. Both accounts. Same redaction rules as `contacts_search`. |
+| `contacts_match_phone` | `name` (1..256), `phoneNumber` (full international E.164 with optional `+`, or digits-only WhatsApp ID), `account` (must be `laia`) | `{result}`: `none`, `unique`, or `multiple` | Read-only check against Laia's contacts. Searches Google by candidate `name` only; the conversation number is never sent to Google. Compares raw full international contact numbers before redaction. Local or malformed contact numbers never match; malformed input numbers fail closed. Fails closed on truncated/capped Google results (`nextPageToken` or a full page) instead of claiming `unique`. Never returns phone numbers, contact IDs, names, or candidate data; writes nothing. |
 | `contacts_create` | `givenName?`, `familyName?`, `displayName?`, `emailAddresses?`, `phoneNumbers?`, `organization?`, `account` | normalized contact | `account` must be `laia`; runtime guard rejects `personal`. At least one mutable field required. `emailAddresses`/`phoneNumbers` accept strings or `{ value }` objects, capped at 20 each. Returned contact is redacted. |
 | `contacts_update` | `resourceName` (`people/...`), `etag`, plus any of `givenName?`, `familyName?`, `displayName?`, `emailAddresses?`, `phoneNumbers?`, `organization?`, `account` | normalized contact | `account` must be `laia`; defense-in-depth runtime guard, API rejects at token layer. `etag` is required for safety. Only the fields you supply are sent; `updatePersonFields` is derived from the non-undefined inputs. Returned contact is redacted. |
 
@@ -81,10 +82,11 @@ forbidden by `validateGrantedScopes`.
 
 ## Data Behavior and Account Coverage
 
-- All eleven tools are live reads or writes against Google APIs; no Gmail, Calendar, or Contacts content is persisted locally and the sidecar has no Engram mount.
+- All thirteen tools are live reads or writes against Google APIs; no Gmail, Calendar, or Contacts content is persisted locally and the sidecar has no Engram mount.
 - The `laia` account failure is fatal on startup (`createGoogleClients` throws) so a half-broken keyring cannot silently fall back. `personal` failures are logged but tolerated; missing `personal` files do not block `laia` traffic.
 - `personal` is re-authorized with `calendar.events.readonly` so `calendar_list_events` returns rich event info for Javier's personal calendar. Event write/delete from `personal` is rejected at the runtime layer (defense-in-depth) and at the Google API layer (token lacks `calendar.events`).
 - `personal` is re-authorized with `contacts.readonly` so `contacts_search`/`contacts_get` return whatever the share label exposes. Contact write from `personal` is rejected at the runtime layer (defense-in-depth) and at the Google API layer (token lacks `contacts`). Sharing the "Mis contactos" label from `dumbo.cata@gmail.com` to `laijmelectronautica@gmail.com` is configured in the Google Contacts UI; this sidecar does not configure the share.
+- `contacts_match_phone` is restricted to the `laia` account (the runtime guard rejects `personal` even if the schema is bypassed), writes or persists nothing, and compares full international numbers only: digits-only WhatsApp conversation IDs are normalized against contact numbers explicitly starting with `+`; local or country-code-guessing matches are never attempted. It calls bounded `searchContacts` with a `phoneNumbers` read mask and fails closed on incomplete results. The sidecar ships the tool, but Laia cannot call it until its name is added to the `google-read` gateway allowlist; this unit does not change gateway state/config.
 - Free/busy uses `calendarExpansionMax = 5`, `groupExpansionMax = 0`, so cross-calendar free-busy lookups are bounded.
 - Token refresh happens lazily on the first tool call after expiry; an out-of-scope refresh fails closed per `validateGrantedScopes`.
 
@@ -136,6 +138,7 @@ Engram, and do not use the deprecated out-of-band copy/paste flow.
 - **Do not** widen `ALLOWED_SCOPES` to include `gmail.send`, `gmail.modify`, `gmail.compose`, `gmail.labels`, `calendar.acl`, `calendar.settings`, or `contacts.other` (write-shared contacts); do not relax `validateGrantedScopes`. `REQUIRED_SCOPES` must stay required and forbidden scopes must stay forbidden.
 - **Do not** log token JSON, refresh tokens, client secrets, message bodies, message IDs, or full API error bodies. Log only the generic envelope.
 - **Do not** persist Gmail content, return raw MIME, decode parts other than `text/plain`, or pass through attachments.
+- **Do not** persist or infer a contact-to-conversation association, infer a project from a match, or use `contacts_match_phone` outside Laia's Google contacts.
 - **Do not** put credentials in `.env`, Compose, state, workspace, Gateway, CLI, or Engram. Provision only via `google-secrets/`.
 - **Do not** edit `docker-compose.yml`, the gateway, the IMAP sidecar, OpenClaw state/config, workspace instructions, or restart anything to "fix" this sidecar.
 

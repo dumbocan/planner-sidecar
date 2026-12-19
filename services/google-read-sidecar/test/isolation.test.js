@@ -46,5 +46,6 @@ test("the sidecar is not published on a host port and is filtered to read tools"
 		"contacts_get",
 		"contacts_create",
 		"contacts_update",
+		"contacts_match_phone",
 	]);
 });

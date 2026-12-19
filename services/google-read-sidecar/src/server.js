@@ -35,6 +35,8 @@ function createMcpServer() {
     .describe('Which Google account to use. "laia" (laijmelectronautica@gmail.com, contacts read+write) or "personal" (dumbo.cata@gmail.com, contacts read-only). Defaults to "laia".');
   const writeAccountField = z.enum(['laia']).optional().default('laia')
     .describe('Which Google account to use. Write operations are restricted to "laia" (laijmelectronautica@gmail.com). Defaults to "laia".');
+  const matchAccountField = z.enum(['laia']).optional().default('laia')
+    .describe('Only Laia\'s Google contacts are matched. Restricted to "laia" (laijmelectronautica@gmail.com). Defaults to "laia".');
   server.registerTool('gmail_search', {
     description: 'Search Gmail with an explicit result limit. Returns sanitized metadata only.',
     inputSchema: z.object({ query: z.string().min(1).max(500), maxResults: z.number().int().min(1).max(20).optional(), account: accountField }),
@@ -151,6 +153,16 @@ function createMcpServer() {
     }),
   }, async (input) => {
     try { return result(await (await getTools()).contactsGet(input)); } catch (error) { return failure(error); }
+  });
+  server.registerTool('contacts_match_phone', {
+    description: 'Private read-only check of a known WhatsApp conversation number against Laia Google contacts matching a candidate name. Searches Google by candidate name only, never sends the phone number to Google, compares full international numbers before redaction, and returns only { result: "none" | "unique" | "multiple" }. Fail-closed on malformed numbers or truncated/incomplete results. Never returns phone numbers, contact IDs, or candidate/contact data.',
+    inputSchema: z.object({
+      name: z.string().min(1).max(256),
+      phoneNumber: z.string().min(1).max(32),
+      account: matchAccountField,
+    }),
+  }, async (input) => {
+    try { return result(await (await getTools()).contactsMatchPhone(input)); } catch (error) { return failure(error); }
   });
   server.registerTool('contacts_create', {
     description: 'Create a Contact. Write operations are restricted to the laia account; the runtime rejects other accounts even if the schema is bypassed. Requires at least one of: givenName, familyName, displayName, emailAddresses, phoneNumbers, organization.',

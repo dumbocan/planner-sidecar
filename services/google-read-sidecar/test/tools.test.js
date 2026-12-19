@@ -382,7 +382,7 @@ test('calendar update and delete forward to calendar.events.patch and delete on 
   assert.equal(calls[1].request.eventId, 'event-1');
 });
 
-test('exports the twelve canonical tool names in canonical order', () => {
+test('exports the thirteen canonical tool names in canonical order', () => {
   assert.deepEqual(TOOL_NAMES, [
     'gmail_search',
     'gmail_get_sanitized',
@@ -394,6 +394,7 @@ test('exports the twelve canonical tool names in canonical order', () => {
     'calendar_delete_event',
     'contacts_search',
     'contacts_get',
+    'contacts_match_phone',
     'contacts_create',
     'contacts_update',
   ]);
@@ -834,5 +835,305 @@ test('contacts_update rejects missing etag and bad resourceName', async () => {
   await assert.rejects(
     () => tools.contactsUpdate({ resourceName: 'people/c1', etag: 'e1', account: 'laia' }),
     /at least one field/,
+  );
+});
+
+test('contacts_match_phone matches an exact international number, searches by candidate name only, and returns only unique', async () => {
+  const requests = [];
+  let writeCalls = 0;
+  const tools = createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts(request) {
+            requests.push(request);
+            return {
+              data: {
+                results: [
+                  {
+                    person: {
+                      resourceName: 'people/c1',
+                      names: [{ displayName: 'Candidato' }],
+                      phoneNumbers: [
+                        { value: '+34 600 111 222', type: 'mobile' },
+                        { value: '+34 (600) 111-222', type: 'work' },
+                      ],
+                    },
+                  },
+                  {
+                    person: {
+                      resourceName: 'people/c2',
+                      names: [{ displayName: 'Candidato' }],
+                      phoneNumbers: [{ value: '+34 600 999 888', type: 'mobile' }],
+                    },
+                  },
+                ],
+              },
+            };
+          },
+          async createContact() {
+            writeCalls += 1;
+            throw new Error('write should not be called');
+          },
+          async updateContact() {
+            writeCalls += 1;
+            throw new Error('write should not be called');
+          },
+        },
+      },
+    },
+    personal: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts() {
+            throw new Error('personal searchContacts should not be called');
+          },
+        },
+      },
+    },
+  });
+
+  const fromWhatsAppId = await tools.contactsMatchPhone({
+    name: 'Candidato',
+    phoneNumber: '34600111222',
+    account: 'laia',
+  });
+  const fromE164 = await tools.contactsMatchPhone({
+    name: 'Candidato',
+    phoneNumber: '+34600111222',
+    account: 'laia',
+  });
+
+  assert.deepEqual(fromWhatsAppId, { result: 'unique' });
+  assert.deepEqual(fromE164, { result: 'unique' });
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.deepEqual(Object.keys(request).sort(), ['pageSize', 'query', 'readMask']);
+    assert.equal(request.query, 'Candidato');
+    assert.equal(request.pageSize, 30);
+    assert.equal(request.readMask, 'phoneNumbers');
+    assert.equal(JSON.stringify(request).includes('34600111222'), false);
+    assert.equal(JSON.stringify(request).includes('600111222'), false);
+  }
+  assert.equal(writeCalls, 0);
+  const serialized = JSON.stringify(fromWhatsAppId);
+  for (const secret of ['34600111222', '600111222', 'people/c1', 'people/c2', 'Candidato']) {
+    assert.equal(serialized.includes(secret), false);
+  }
+});
+
+test('contacts_match_phone returns none without guessing local or malformed contact numbers', async () => {
+  const tools = createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts() {
+            return {
+              data: {
+                results: [
+                  {
+                    person: {
+                      resourceName: 'people/c1',
+                      phoneNumbers: [
+                        { value: '600111222', type: 'mobile' },
+                        { value: '+34 600 111 22x', type: 'home' },
+                        { value: '+034600111222', type: 'other' },
+                        { value: '+34 600 111 223', type: 'work' },
+                      ],
+                    },
+                  },
+                ],
+              },
+            };
+          },
+        },
+      },
+    },
+    personal: { gmail: {}, calendar: {}, people: { people: {} } },
+  });
+
+  const result = await tools.contactsMatchPhone({
+    name: 'Candidato',
+    phoneNumber: '34600111222',
+    account: 'laia',
+  });
+
+  assert.deepEqual(result, { result: 'none' });
+});
+
+test('contacts_match_phone distinguishes one contact with repeated data from multiple distinct contacts', async () => {
+  const makeTools = (results) => createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts() {
+            return { data: { results } };
+          },
+        },
+      },
+    },
+    personal: { gmail: {}, calendar: {}, people: { people: {} } },
+  });
+
+  const oneContactRepeated = await makeTools([
+    {
+      person: {
+        resourceName: 'people/c1',
+        phoneNumbers: [{ value: '+34 600 111 222' }],
+      },
+    },
+    {
+      person: {
+        resourceName: 'people/c1',
+        phoneNumbers: [{ value: '+34 600 111 222' }, { value: '+34600111222' }],
+      },
+    },
+  ]).contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222', account: 'laia' });
+
+  const twoContacts = await makeTools([
+    { person: { resourceName: 'people/c1', phoneNumbers: [{ value: '+34 600 111 222' }] } },
+    { person: { resourceName: 'people/c2', phoneNumbers: [{ value: '+34600111222' }] } },
+  ]).contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222', account: 'laia' });
+
+  assert.deepEqual(oneContactRepeated, { result: 'unique' });
+  assert.deepEqual(twoContacts, { result: 'multiple' });
+  for (const secret of ['34600111222', '600111222', 'people/c1', 'people/c2', 'Candidato']) {
+    assert.equal(JSON.stringify(twoContacts).includes(secret), false);
+  }
+});
+
+test('contacts_match_phone defaults to laia and rejects personal before calling Google', async () => {
+  let laiaCalls = 0;
+  let personalCalls = 0;
+  const tools = createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts() {
+            laiaCalls += 1;
+            return { data: { results: [] } };
+          },
+        },
+      },
+    },
+    personal: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts() {
+            personalCalls += 1;
+            return { data: { results: [] } };
+          },
+        },
+      },
+    },
+  });
+
+  assert.deepEqual(
+    await tools.contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222' }),
+    { result: 'none' },
+  );
+  await assert.rejects(
+    () => tools.contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222', account: 'personal' }),
+    /laia account/,
+  );
+  assert.equal(laiaCalls, 1);
+  assert.equal(personalCalls, 0);
+});
+
+test('contacts_match_phone fails closed on malformed input numbers and names before calling Google', async () => {
+  let calls = 0;
+  const tools = createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {},
+      people: {
+        people: {
+          async searchContacts() {
+            calls += 1;
+            return { data: { results: [] } };
+          },
+        },
+      },
+    },
+    personal: { gmail: {}, calendar: {}, people: { people: {} } },
+  });
+
+  const badNumbers = [
+    '',
+    '   ',
+    'phone',
+    '600 111 222',
+    '600-111-222',
+    '+600111222x',
+    '+034600111222',
+    '34600111222+',
+    '1234567890123456',
+    34600111222,
+    null,
+  ];
+  for (const phoneNumber of badNumbers) {
+    await assert.rejects(
+      () => tools.contactsMatchPhone({ name: 'Candidato', phoneNumber, account: 'laia' }),
+      /phoneNumber/,
+      `expected rejection for ${JSON.stringify(phoneNumber)}`,
+    );
+  }
+  await assert.rejects(
+    () => tools.contactsMatchPhone({ name: '   ', phoneNumber: '34600111222', account: 'laia' }),
+    /name must be/,
+  );
+  assert.equal(calls, 0);
+});
+
+test('contacts_match_phone fails closed on provider errors and truncated or capped results', async () => {
+  const makeTools = (searchContacts) => createReadTools({
+    laia: { gmail: {}, calendar: {}, people: { people: { searchContacts } } },
+    personal: { gmail: {}, calendar: {}, people: { people: {} } },
+  });
+
+  const providerErrorTools = makeTools(async () => { throw new Error('provider unavailable'); });
+  await assert.rejects(
+    () => providerErrorTools.contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222', account: 'laia' }),
+    /provider unavailable/,
+  );
+
+  const nextPageTools = makeTools(async () => ({
+    data: {
+      nextPageToken: 'more-results',
+      results: [
+        { person: { resourceName: 'people/c1', phoneNumbers: [{ value: '+34600111222' }] } },
+      ],
+    },
+  }));
+  await assert.rejects(
+    () => nextPageTools.contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222', account: 'laia' }),
+    /incomplete/,
+  );
+
+  const cappedTools = makeTools(async () => ({
+    data: {
+      results: Array.from({ length: 30 }, (_, index) => ({
+        person: {
+          resourceName: `people/c${index}`,
+          phoneNumbers: [{ value: index === 0 ? '+34600111222' : `+34600${String(index).padStart(6, '0')}` }],
+        },
+      })),
+    },
+  }));
+  await assert.rejects(
+    () => cappedTools.contactsMatchPhone({ name: 'Candidato', phoneNumber: '34600111222', account: 'laia' }),
+    /incomplete/,
   );
 });
