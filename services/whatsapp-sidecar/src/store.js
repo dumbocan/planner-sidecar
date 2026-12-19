@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conversation
   ON messages (conversation_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp
+  ON messages (timestamp);
 CREATE TABLE IF NOT EXISTS attachment_jobs (
   message_id       TEXT PRIMARY KEY,
   provider         TEXT NOT NULL CHECK (provider IN ('meta','ycloud')),
@@ -63,6 +65,18 @@ CREATE INDEX IF NOT EXISTS idx_message_transcripts_status
   ON message_transcripts (status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_message_transcripts_lease
   ON message_transcripts (status, lease_until);
+CREATE TABLE IF NOT EXISTS message_ingest (
+  ingest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS message_reader_state (
+  reader     TEXT PRIMARY KEY,
+  acked_seq  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS message_reader_delivery (
+  reader        TEXT PRIMARY KEY,
+  delivered_seq INTEGER NOT NULL DEFAULT 0
+);
 `;
 
 export function openStore(dbPath, { logger = console } = {}) {
@@ -79,6 +93,22 @@ export function openStore(dbPath, { logger = console } = {}) {
     ON CONFLICT(message_id) DO NOTHING
   `);
   const updateStatus = db.prepare('UPDATE messages SET status = ? WHERE message_id = ?');
+  const insertIngest = db.prepare('INSERT INTO message_ingest (message_id) VALUES (?)');
+  // Future-only initial scope: a new reader starts at the ingestion head that
+  // exists at store open, never backfilling older history rows. Existing
+  // reader state survives restarts unchanged.
+  db.prepare(`
+    INSERT INTO message_reader_state (reader, acked_seq)
+    SELECT 'default', COALESCE((SELECT MAX(ingest_seq) FROM message_ingest), 0)
+    WHERE NOT EXISTS (SELECT 1 FROM message_reader_state WHERE reader = 'default')
+  `).run();
+  // Highest sequence returned by a read, used to reject forged cursors that
+  // would acknowledge messages the agent has not seen yet.
+  db.prepare(`
+    INSERT INTO message_reader_delivery (reader, delivered_seq)
+    SELECT 'default', COALESCE((SELECT acked_seq FROM message_reader_state WHERE reader = 'default'), 0)
+    WHERE NOT EXISTS (SELECT 1 FROM message_reader_delivery WHERE reader = 'default')
+  `).run();
   const insertJob = db.prepare(`
     INSERT INTO attachment_jobs (
       message_id, provider, media_id, media_url, mime_type, original_name,
@@ -117,6 +147,13 @@ export function openStore(dbPath, { logger = console } = {}) {
         record.timestamp ?? null, record.type ?? null, record.text ?? null,
         record.mediaId ?? null, record.conversationId ?? null, record.status ?? 'received',
       );
+      // Ingestion order is assigned once on first insert; duplicates and
+      // provider history sync are no-ops here, so historical messages never
+      // become incremental future items.
+      if (result.changes > 0 && record.history !== true &&
+          typeof record.messageId === 'string' && record.messageId.length > 0) {
+        insertIngest.run(record.messageId);
+      }
       // Queue only a newly stored live inbound media message, in the same
       // transaction as its row so the message and job never diverge.
       if (result.changes > 0 && record.queueMedia === true &&
@@ -143,12 +180,24 @@ export function openStore(dbPath, { logger = console } = {}) {
   // Column list is the caller-visible contract: no wa_id (identical to
   // conversation_id), no media_id or provider URL. Attachment and transcript
   // columns are additive projections of the worker tables.
-  function listMessages({ conversationId = null, from = null, to = null, cursor = null, limit }) {
+  const MESSAGE_COLUMNS = `
+    m.message_id, m.conversation_id, m.direction, m.origin, m.timestamp, m.type, m.text, m.status,
+    t.transcript AS transcript,
+    t.status AS transcript_status,
+    a.attachment_path AS attachment_path,
+    a.status AS attachment_status,
+    a.original_name AS original_name`;
+
+  function buildWhere({ conversationId = null, from = null, to = null, text = null, direction = null, cursor = null }) {
     const clauses = [];
     const params = [];
     if (conversationId !== null) {
       clauses.push('m.conversation_id = ?');
       params.push(conversationId);
+    }
+    if (direction !== null) {
+      clauses.push('m.direction = ?');
+      params.push(direction);
     }
     if (from !== null) {
       clauses.push('m.timestamp >= ?');
@@ -157,6 +206,12 @@ export function openStore(dbPath, { logger = console } = {}) {
     if (to !== null) {
       clauses.push('m.timestamp < ?');
       params.push(to);
+    }
+    if (text !== null) {
+      // Escape LIKE wildcards so caller text is a literal substring.
+      const escaped = text.replace(/[\\%_]/g, '\\$&');
+      clauses.push("lower(m.text) LIKE lower(?) ESCAPE '\\'");
+      params.push(`%${escaped}%`);
     }
     if (cursor !== null) {
       // Keyset after (timestamp DESC, message_id DESC). SQLite sorts NULL
@@ -169,14 +224,13 @@ export function openStore(dbPath, { logger = console } = {}) {
         params.push(cursor.timestamp, cursor.timestamp, cursor.messageId);
       }
     }
-    const where = clauses.length === 0 ? '' : `WHERE ${clauses.join(' AND ')}`;
+    return { where: clauses.length === 0 ? '' : `WHERE ${clauses.join(' AND ')}`, params };
+  }
+
+  function listMessages({ conversationId = null, from = null, to = null, cursor = null, limit }) {
+    const { where, params } = buildWhere({ conversationId, from, to, cursor });
     return db.prepare(`
-      SELECT m.message_id, m.conversation_id, m.direction, m.origin, m.timestamp, m.type, m.text, m.status,
-             t.transcript AS transcript,
-             t.status AS transcript_status,
-             a.attachment_path AS attachment_path,
-             a.status AS attachment_status,
-             a.original_name AS original_name
+      SELECT ${MESSAGE_COLUMNS}
       FROM messages m
       LEFT JOIN attachment_jobs a ON a.message_id = m.message_id
       LEFT JOIN message_transcripts t ON t.message_id = m.message_id
@@ -186,5 +240,57 @@ export function openStore(dbPath, { logger = console } = {}) {
     `).all(...params, limit);
   }
 
-  return { db, saveMessage, applyStatus, listMessages };
+  function searchMessages({ conversationId = null, from = null, to = null, text = null, direction = null, cursor = null, limit }) {
+    const { where, params } = buildWhere({ conversationId, from, to, text, direction, cursor });
+    return db.prepare(`
+      SELECT ${MESSAGE_COLUMNS}
+      FROM messages m
+      LEFT JOIN attachment_jobs a ON a.message_id = m.message_id
+      LEFT JOIN message_transcripts t ON t.message_id = m.message_id
+      ${where}
+      ORDER BY m.timestamp DESC, m.message_id DESC
+      LIMIT ?
+    `).all(...params, limit);
+  }
+
+  function readNewMessages({ limit }) {
+    const state = db.prepare("SELECT acked_seq FROM message_reader_state WHERE reader = 'default'").get();
+    const rows = db.prepare(`
+      SELECT ${MESSAGE_COLUMNS}, i.ingest_seq AS _ingest_seq
+      FROM message_ingest i
+      JOIN messages m ON m.message_id = i.message_id
+      LEFT JOIN attachment_jobs a ON a.message_id = m.message_id
+      LEFT JOIN message_transcripts t ON t.message_id = m.message_id
+      WHERE i.ingest_seq > ?
+      ORDER BY i.ingest_seq ASC
+      LIMIT ?
+    `).all(state?.acked_seq ?? 0, limit);
+    const messages = rows.map(({ _ingest_seq, ...message }) => message);
+    const lastSeq = rows.length > 0 ? rows[rows.length - 1]._ingest_seq : null;
+    if (lastSeq !== null) {
+      db.prepare(`
+        UPDATE message_reader_delivery SET delivered_seq = ?
+        WHERE reader = 'default' AND delivered_seq < ?
+      `).run(lastSeq, lastSeq);
+    }
+    return { messages, lastSeq };
+  }
+
+  function ackMessages(seq) {
+    const maxSeq = db.prepare('SELECT COALESCE(MAX(ingest_seq), 0) AS max_seq FROM message_ingest').get().max_seq;
+    if (seq > maxSeq) return { ok: false, reason: 'ahead' };
+    const ackedSeq = db.prepare("SELECT acked_seq FROM message_reader_state WHERE reader = 'default'").get()?.acked_seq ?? 0;
+    const deliveredSeq = db.prepare("SELECT delivered_seq FROM message_reader_delivery WHERE reader = 'default'").get()?.delivered_seq ?? 0;
+    if (seq > ackedSeq && seq > deliveredSeq) return { ok: false, reason: 'unread' };
+    if (seq > ackedSeq) {
+      db.prepare(`
+        UPDATE message_reader_state SET acked_seq = ?
+        WHERE reader = 'default' AND acked_seq < ?
+      `).run(seq, seq);
+    }
+    const committed = db.prepare("SELECT acked_seq FROM message_reader_state WHERE reader = 'default'").get().acked_seq;
+    return { ok: true, ackedSeq: committed };
+  }
+
+  return { db, saveMessage, applyStatus, listMessages, searchMessages, readNewMessages, ackMessages };
 }

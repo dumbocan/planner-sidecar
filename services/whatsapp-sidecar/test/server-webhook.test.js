@@ -194,9 +194,12 @@ test('whatsapp_list_messages groups one participant, newest first, read-only', a
   assert.equal(await accepted.text(), 'EVENT_RECEIVED');
 
   const tools = (await rpc(sidecar, 'tools/list')).body.result.tools;
-  assert.deepEqual(tools.map((tool) => tool.name), ['whatsapp_list_messages']);
-  assert.equal(tools[0].annotations.readOnlyHint, true);
-  assert.deepEqual(Object.keys(tools[0].inputSchema.properties).sort(), ['conversation_id', 'cursor', 'from', 'limit', 'to']);
+  assert.deepEqual(tools.map((tool) => tool.name), [
+    'whatsapp_list_messages', 'whatsapp_read_new_messages', 'whatsapp_ack_messages', 'whatsapp_search_messages',
+  ]);
+  const listTool = tools.find((tool) => tool.name === 'whatsapp_list_messages');
+  assert.equal(listTool.annotations.readOnlyHint, true);
+  assert.deepEqual(Object.keys(listTool.inputSchema.properties).sort(), ['conversation_id', 'cursor', 'from', 'limit', 'to']);
 
   // Processing runs after the 200, so poll through the public tool surface.
   let page;
@@ -394,7 +397,9 @@ test('without a store the tool stays listed and answers one generic error', asyn
   const sidecar = boot({ port: 18803, mcpPort: 18804, dbFile: join(dbDir, 'missing-dir', 'whatsapp.db') });
   await ready(sidecar);
   const tools = (await rpc(sidecar, 'tools/list')).body.result.tools;
-  assert.deepEqual(tools.map((tool) => tool.name), ['whatsapp_list_messages']);
+  assert.deepEqual(tools.map((tool) => tool.name), [
+    'whatsapp_list_messages', 'whatsapp_read_new_messages', 'whatsapp_ack_messages', 'whatsapp_search_messages',
+  ]);
   const failure = await callTool(sidecar, {});
   assert.equal(failure.isError, true);
   assert.equal(failure.text, 'WhatsApp message store is unavailable.');

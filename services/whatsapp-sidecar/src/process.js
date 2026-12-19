@@ -82,7 +82,7 @@ export function processWebhookPayload(payload, store) {
             const record = toRecord(message, isBusiness
               ? { direction: 'out', origin: 'app', threadId: thread.id }
               : { direction: 'in', origin: 'customer' });
-            store.saveMessage(record);
+            store.saveMessage({ ...record, history: true });
             saved += 1;
           }
         }

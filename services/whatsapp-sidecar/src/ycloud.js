@@ -86,6 +86,7 @@ function ingest(event, config, store) {
     direction: isInbound ? 'in' : 'out', origin: isInbound ? 'customer' : 'app',
     timestamp: Math.floor(timestamp / 1000), type: message.type, text,
     mediaId: media?.mediaId ?? null, media,
+    history: event.type === 'whatsapp.smb.history',
     queueMedia: Boolean(isInbound && event.type === LIVE_INBOUND && media),
   });
   return saved ? [200, 'EVENT_RECEIVED'] : [503, 'store unavailable'];
