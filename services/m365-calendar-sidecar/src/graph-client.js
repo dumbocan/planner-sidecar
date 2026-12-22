@@ -1,5 +1,17 @@
 const GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0";
 
+// Graph rejects "primary" as a calendar id; treat it as the default calendar.
+const DEFAULT_CALENDAR_ALIASES = new Set(["primary", "default"]);
+
+function normalizeCalendarId(calendarId) {
+  if (typeof calendarId !== "string") return calendarId;
+  const trimmed = calendarId.trim();
+  if (!trimmed || DEFAULT_CALENDAR_ALIASES.has(trimmed.toLowerCase())) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 export class GraphError extends Error {
   constructor(message, { status, url, method }) {
     super(message);
@@ -136,13 +148,13 @@ export function createGraphClient({
       return Array.isArray(response?.value) ? response.value : [];
     },
     async listEvents({ startDateTime, endDateTime, calendarId } = {}) {
-      const path = calendarId
-        ? `/me/calendars/${calendarId}/calendarView`
+      const resolvedCalendarId = normalizeCalendarId(calendarId);
+      const path = resolvedCalendarId
+        ? `/me/calendars/${resolvedCalendarId}/calendarView`
         : "/me/calendarView";
       const query = {
         startDateTime,
         endDateTime,
-        ...(calendarId ? {} : {}),
       };
       const response = await request("GET", path, {
         select:
@@ -153,8 +165,9 @@ export function createGraphClient({
       return Array.isArray(response?.value) ? response.value : [];
     },
     async getEvent(eventId, { calendarId } = {}) {
-      const path = calendarId
-        ? `/me/calendars/${calendarId}/events/${eventId}`
+      const resolvedCalendarId = normalizeCalendarId(calendarId);
+      const path = resolvedCalendarId
+        ? `/me/calendars/${resolvedCalendarId}/events/${eventId}`
         : `/me/events/${eventId}`;
       return await request("GET", path, {
         select:
@@ -162,23 +175,26 @@ export function createGraphClient({
       });
     },
     async getEventWithEtag(eventId, { calendarId } = {}) {
-      const path = calendarId
-        ? `/me/calendars/${calendarId}/events/${eventId}`
+      const resolvedCalendarId = normalizeCalendarId(calendarId);
+      const path = resolvedCalendarId
+        ? `/me/calendars/${resolvedCalendarId}/events/${eventId}`
         : `/me/events/${eventId}`;
       const etag = await fetchEventEtag(path);
       return { id: eventId, etag };
     },
     async createEvent(body, { calendarId } = {}) {
-      const path = calendarId
-        ? `/me/calendars/${calendarId}/events`
+      const resolvedCalendarId = normalizeCalendarId(calendarId);
+      const path = resolvedCalendarId
+        ? `/me/calendars/${resolvedCalendarId}/events`
         : "/me/events";
       return await request("POST", path, { body });
     },
     async updateEvent(eventId, body, { calendarId } = {}) {
-      const current = await this.getEventWithEtag(eventId, { calendarId });
+      const resolvedCalendarId = normalizeCalendarId(calendarId);
+      const current = await this.getEventWithEtag(eventId, { calendarId: resolvedCalendarId });
       const etag = current?.etag;
-      const path = calendarId
-        ? `/me/calendars/${calendarId}/events/${eventId}`
+      const path = resolvedCalendarId
+        ? `/me/calendars/${resolvedCalendarId}/events/${eventId}`
         : `/me/events/${eventId}`;
       if (!etag)
         throw new GraphError("Event not found or missing etag", {
@@ -193,10 +209,11 @@ export function createGraphClient({
       });
     },
     async deleteEvent(eventId, { calendarId } = {}) {
-      const current = await this.getEventWithEtag(eventId, { calendarId });
+      const resolvedCalendarId = normalizeCalendarId(calendarId);
+      const current = await this.getEventWithEtag(eventId, { calendarId: resolvedCalendarId });
       const etag = current?.etag;
-      const path = calendarId
-        ? `/me/calendars/${calendarId}/events/${eventId}`
+      const path = resolvedCalendarId
+        ? `/me/calendars/${resolvedCalendarId}/events/${eventId}`
         : `/me/events/${eventId}`;
       if (!etag)
         throw new GraphError("Event not found or missing etag", {

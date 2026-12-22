@@ -108,7 +108,7 @@ function createMcpServer() {
     try { return result(await tools.extractPdfInFolder(input)); } catch (error) { return failure('mail_extract_pdf_in_folder', error); }
   });
   server.registerTool('mail_save_attachment', {
-    description: 'Save one PDF attachment from a specific message to the shared workspace, under outDir. Requires confirm:true. Writes only inside the configured workspace root, sanitizes the filename, dedupes by sha256, and never modifies the mailbox. Returns the relative path and hash.',
+    description: 'Save one PDF attachment from a specific message to the shared workspace, under outDir. Requires confirm:true. outDir must be under comercios/ (e.g. comercios/2026-12-22/Cliente), the only writable workspace directory mounted in this sidecar; any other outDir fails. Sanitizes the filename, dedupes by sha256, never modifies the mailbox. Returns the relative path and hash.',
     inputSchema: z.object({
       folder: z.string().min(1).max(256),
       uid: z.number().int().min(1),

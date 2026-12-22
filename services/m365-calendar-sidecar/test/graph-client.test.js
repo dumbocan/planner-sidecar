@@ -84,6 +84,44 @@ test("listEvents with calendarId uses /me/calendars/{id}/calendarView", async ()
   assert.match(calls[0].url, /\/me\/calendars\/cal-abc\/calendarView/);
 });
 
+test("listEvents treats calendarId \"primary\" as the default calendar", async () => {
+  const calls = [];
+  const client = createGraphClient({
+    getAccessToken: async () => "token-a",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return makeResponse(200, JSON.stringify({ value: [] }));
+    },
+  });
+
+  await client.listEvents({
+    startDateTime: "2026-12-21T00:00:00.000Z",
+    endDateTime: "2026-12-22T00:00:00.000Z",
+    calendarId: "primary",
+  });
+
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/me\/calendarView/);
+  assert.equal(calls[0].url.includes("/calendars/"), false);
+});
+
+test("createEvent treats calendarId \"default\" as the default calendar", async () => {
+  const calls = [];
+  const client = createGraphClient({
+    getAccessToken: async () => "token-a",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return makeResponse(201, JSON.stringify({ id: "ev-1" }));
+    },
+  });
+
+  await client.createEvent({ subject: "x" }, { calendarId: "DEFAULT" });
+
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/me\/events(\?|$)/);
+  assert.equal(calls[0].url.includes("/calendars/"), false);
+});
+
 test("401 refreshes token once and retries the request", async () => {
   const calls = [];
   const tokenCalls = [];
