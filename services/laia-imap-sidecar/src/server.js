@@ -35,6 +35,18 @@ function createMcpServer() {
   }, async (input) => {
     try { return result(await tools.listDigestCandidates(input)); } catch (error) { return failure('mail_list_digest_candidates', error); }
   });
+  server.registerTool('mail_read_new_messages', {
+    description: 'Incremental triage read across ALL selectable IMAP mailboxes (not just INBOX): returns {messages, remaining} with up to `limit` (max 50, default 20) oldest messages not yet triaged, each with messageId, mailbox, date, from, subject. Reading never advances the marker; after processing the batch call mail_ack_messages with its messageIds. Never marks mail read on the server.',
+    inputSchema: z.object({ limit: z.number().int().min(1).max(50).optional() }),
+  }, async (input) => {
+    try { return result(await tools.readNewMessages(input)); } catch (error) { return failure('mail_read_new_messages', error); }
+  });
+  server.registerTool('mail_ack_messages', {
+    description: 'Confirm already-processed IMAP messages for the incremental triage marker. Marks the given messageIds as triaged (only ids present in the local intake store; idempotent) and returns {triaged, remaining}. It never marks mail read on the mail server and never deletes or moves anything.',
+    inputSchema: z.object({ messageIds: z.array(z.string().min(1).max(512)).min(1).max(100) }),
+  }, async (input) => {
+    try { return result(await tools.ackMessages(input)); } catch (error) { return failure('mail_ack_messages', error); }
+  });
   server.registerTool('mail_get_sanitized_excerpt', {
     description: 'Read one bounded, redacted IMAP excerpt. Never returns raw MIME or attachments.',
     inputSchema: z.object({ messageId: z.string().min(1).max(512), maxChars: z.number().int().min(1).max(2000).optional() }),

@@ -4,6 +4,8 @@ import { createPdfToolClient } from "./pdf-tool-client.js";
 
 export const TOOL_NAMES = [
 	"mail_list_digest_candidates",
+	"mail_read_new_messages",
+	"mail_ack_messages",
 	"mail_get_sanitized_excerpt",
 	"mail_get_thread_metadata",
 	"mail_list_mailboxes",
@@ -17,6 +19,8 @@ export const TOOL_NAMES = [
 
 const MAX_EXCERPT_CHARS = 2000;
 const MAX_DIGEST_CANDIDATES = 20;
+const MAX_TRIAGE_BATCH = 50;
+const MAX_TRIAGE_ACK_IDS = 100;
 const MAX_THREAD_MESSAGES = 20;
 const MAX_MAILBOX_LIST = 200;
 const MAX_SEARCH_RESULTS = 20;
@@ -271,6 +275,27 @@ export function createMailTools({
 			);
 		},
 
+		async readNewMessages({ limit } = {}) {
+			await beforeRead();
+			const bounded = boundedInteger(limit, 20, MAX_TRIAGE_BATCH);
+			const messages = state.listUntriagedMessages(bounded);
+			const remaining = Math.max(0, state.countUntriagedMessages() - messages.length);
+			return { messages, remaining };
+		},
+
+		async ackMessages({ messageIds } = {}) {
+			if (!Array.isArray(messageIds) || messageIds.length < 1 || messageIds.length > MAX_TRIAGE_ACK_IDS) {
+				throw new Error(`messageIds must be an array of 1 to ${MAX_TRIAGE_ACK_IDS} message ids`);
+			}
+			for (const messageId of messageIds) {
+				if (typeof messageId !== "string" || messageId.length < 1 || messageId.length > 512) {
+					throw new Error("messageIds must contain bounded Message-IDs");
+				}
+			}
+			const triaged = state.markTriaged(messageIds);
+			return { triaged, remaining: state.countUntriagedMessages() };
+		},
+
 		async getSanitizedExcerpt({ messageId, maxChars } = {}) {
 			if (
 				typeof messageId !== "string" ||
@@ -279,7 +304,6 @@ export function createMailTools({
 			) {
 				throw new Error("messageId must be a bounded Message-ID");
 			}
-			await beforeRead();
 			const message = await state.getMessage(messageId);
 			if (!message) throw new Error("message not found");
 			return {
@@ -303,7 +327,6 @@ export function createMailTools({
 			) {
 				throw new Error("messageId must be a bounded Message-ID");
 			}
-			await beforeRead();
 			return state.getThreadMetadata(
 				messageId,
 				boundedInteger(limit, 10, MAX_THREAD_MESSAGES),

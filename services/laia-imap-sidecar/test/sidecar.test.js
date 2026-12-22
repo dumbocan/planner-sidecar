@@ -28,6 +28,8 @@ const configPath = new URL("../../../state/openclaw.json", import.meta.url);
 test("exports only the approved bounded mail tools, with one confined write", () => {
 	assert.deepEqual(TOOL_NAMES, [
 		"mail_list_digest_candidates",
+		"mail_read_new_messages",
+		"mail_ack_messages",
 		"mail_get_sanitized_excerpt",
 		"mail_get_thread_metadata",
 		"mail_list_mailboxes",
@@ -201,21 +203,23 @@ test("defaults the bootstrap window to 30 days and rejects unbounded configurati
 	}
 });
 
-test("sync selects only selectable Inbox and Sent mailboxes", () => {
+test("sync selects every selectable mailbox, not just Inbox and Sent", () => {
 	assert.deepEqual(
 		selectSyncMailboxes([
 			{ path: "INBOX", name: "Inbox" },
 			{ path: "Sent", name: "Sent", flags: new Set(["\\Noselect"]) },
 			{ path: "INBOX.Sent", name: "Sent", specialUse: "\\Sent" },
+			{ path: "INBOX.kit digital", name: "kit digital" },
 		]),
 		[
 			{ path: "INBOX", name: "Inbox" },
 			{ path: "INBOX.Sent", name: "Sent", specialUse: "\\Sent" },
+			{ path: "INBOX.kit digital", name: "kit digital" },
 		],
 	);
 });
 
-test("selects Inbox and the discovered Sent mailbox without relying on message content", () => {
+test("selects every selectable mailbox path without relying on message content", () => {
 	const selected = selectSyncMailboxes([
 		{ path: "INBOX" },
 		{ path: "Archive/Sent", name: "Sent", specialUse: "\\Sent" },
@@ -224,8 +228,48 @@ test("selects Inbox and the discovered Sent mailbox without relying on message c
 	]);
 	assert.deepEqual(
 		selected.map((mailbox) => mailbox.path),
-		["INBOX", "Archive/Sent", "Localized Sent"],
+		["INBOX", "Archive/Sent", "Localized Sent", "Other"],
 	);
+});
+
+test("mail_read_new_messages pages untriaged mail and ack advances the marker", async () => {
+	const triaged = new Set();
+	const rows = [
+		{ messageId: "<m1@test>", mailbox: "INBOX", date: "2026-12-22T08:00:00Z", from: "a@test", subject: "Uno" },
+		{ messageId: "<m2@test>", mailbox: "INBOX.kit digital", date: "2026-12-22T09:00:00Z", from: "b@test", subject: "Dos" },
+	];
+	const tools = createMailTools({
+		state: {
+			listUntriagedMessages(limit) {
+				return rows.filter((row) => !triaged.has(row.messageId)).slice(0, limit);
+			},
+			countUntriagedMessages() {
+				return rows.filter((row) => !triaged.has(row.messageId)).length;
+			},
+			markTriaged(ids) {
+				let n = 0;
+				for (const id of ids) {
+					if (rows.some((row) => row.messageId === id) && !triaged.has(id)) {
+						triaged.add(id);
+						n += 1;
+					}
+				}
+				return n;
+			},
+		},
+	});
+	const first = await tools.readNewMessages({ limit: 1 });
+	assert.equal(first.messages.length, 1);
+	assert.equal(first.messages[0].messageId, "<m1@test>");
+	assert.equal(first.remaining, 1);
+	const second = await tools.readNewMessages({ limit: 1 });
+	assert.equal(second.messages[0].messageId, "<m1@test>");
+	const acked = await tools.ackMessages({ messageIds: ["<m1@test>"] });
+	assert.equal(acked.triaged, 1);
+	assert.equal(acked.remaining, 1);
+	const third = await tools.readNewMessages({ limit: 10 });
+	assert.deepEqual(third.messages.map((row) => row.messageId), ["<m2@test>"]);
+	assert.equal(third.remaining, 0);
 });
 
 test("bootstraps only internal dates within the cutoff and seeds the cursor at the captured UIDNEXT watermark", async () => {

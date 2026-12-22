@@ -137,16 +137,9 @@ function isoDayString(date) {
 export function selectSyncMailboxes(mailboxes) {
 	if (!Array.isArray(mailboxes)) throw new Error("IMAP mailbox list is invalid");
 	const selectablePaths = new Set(selectSelectablePaths(mailboxes));
-	return mailboxes.filter((mailbox) => {
-		if (!selectablePaths.has(mailbox?.path)) return false;
-		if (mailbox.path === "INBOX" || mailbox.specialUse === "\\Sent")
-			return true;
-		return SENT_MAILBOX_NAMES.has(
-			String(mailbox.name ?? "")
-				.trim()
-				.toLowerCase(),
-		);
-	});
+	return mailboxes.filter((mailbox) =>
+		selectablePaths.has(mailbox?.path),
+	);
 }
 
 function resolveSelectableMailboxPath(requested, mailboxes) {
@@ -889,6 +882,9 @@ export class ImapIntake {
 					subject: sanitizeExcerpt(metadata.envelope?.subject ?? "", 256),
 					sanitizedExcerpt: sanitizeExcerpt(parsed.body),
 				});
+				// Bootstrap history is baseline: only mail arriving after the first sync
+				// of a mailbox counts as untriaged for the incremental marker.
+				if (isBootstrap) this.state.markTriaged?.([messageId]);
 				lastUid = uid;
 			}
 			if (isBootstrap)
