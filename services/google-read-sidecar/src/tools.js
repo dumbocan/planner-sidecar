@@ -242,6 +242,41 @@ function validateEventDateTime(value, field) {
   throw new Error(`${field} must include a dateTime (RFC3339) or date (YYYY-MM-DD)`);
 }
 
+// Converts a dateTime without offset (paired with an IANA timeZone) to UTC ms.
+function dateTimeToUtcMs(dateTime, timeZone) {
+  if (typeof dateTime !== 'string') return NaN;
+  const direct = Date.parse(dateTime);
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/.test(dateTime)) return direct;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(dateTime);
+  if (!match || !timeZone) return direct;
+  try {
+    const guess = Date.UTC(+match[1], +match[2] - 1, +match[3], +match[4], +match[5], +(match[6] ?? 0));
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(guess));
+    const zone = Object.fromEntries(parts.filter((part) => part.type !== 'literal').map((part) => [part.type, part.value]));
+    const zoneAsUtc = Date.UTC(+zone.year, +zone.month - 1, +zone.day, +zone.hour, +zone.minute, +zone.second);
+    return guess - (zoneAsUtc - guess);
+  } catch {
+    return direct;
+  }
+}
+
+function timedInterval(event) {
+  if (typeof event?.start?.dateTime !== 'string' || typeof event?.end?.dateTime !== 'string') return null;
+  const start = Date.parse(event.start.dateTime);
+  const end = Date.parse(event.end.dateTime);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  return { start, end };
+}
+
 function validateAttendees(value) {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error('attendees must be an array of email strings');
@@ -596,7 +631,7 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
       };
     },
 
-    async calendarCreateEvent({ calendarId, summary, description, start, end, timeZone, attendees, account }) {
+    async calendarCreateEvent({ calendarId, summary, description, start, end, timeZone, attendees, allowOverlap, account }) {
       if (account !== WRITE_ACCOUNT) {
         throw new Error('write operations require the laia account');
       }
@@ -614,6 +649,36 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
         throw new Error('timeZone must be a string of 1 to 128 characters');
       }
       const normalizedAttendees = validateAttendees(attendees);
+      // Timed events are checked against the day's existing events in code so
+      // the assistant never silently overlaps a confirmed appointment.
+      const startMs = typeof start.dateTime === 'string' ? dateTimeToUtcMs(start.dateTime, timeZone ?? start.timeZone) : NaN;
+      const endMs = typeof end.dateTime === 'string' ? dateTimeToUtcMs(end.dateTime, timeZone ?? end.timeZone) : NaN;
+      if (allowOverlap !== true && Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+        const listing = await calendar.events.list({
+          calendarId,
+          timeMin: new Date(startMs).toISOString(),
+          timeMax: new Date(endMs).toISOString(),
+          singleEvents: true,
+          showDeleted: false,
+          maxResults: 50,
+        });
+        const conflicts = (Array.isArray(listing?.data?.items) ? listing.data.items : [])
+          .filter((event) => event?.status !== 'cancelled')
+          .map((event) => {
+            const interval = timedInterval(event);
+            if (!interval || interval.end <= startMs || interval.start >= endMs) return null;
+            return {
+              id: event.id,
+              summary: redactText(event.summary, 256),
+              start: event.start,
+              end: event.end,
+            };
+          })
+          .filter(Boolean);
+        if (conflicts.length > 0) {
+          return { status: 'conflict', created: false, conflicts };
+        }
+      }
       const requestBody = {
         summary,
         ...(description !== undefined ? { description } : {}),

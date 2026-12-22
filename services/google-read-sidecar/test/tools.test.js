@@ -307,6 +307,7 @@ test('calendar create event forwards to calendar.events.insert on the laia accou
       gmail: {},
       calendar: {
         events: {
+          async list() { return { data: { items: [] } }; },
           async insert(request) {
             captured = request;
             return {
@@ -341,6 +342,88 @@ test('calendar create event forwards to calendar.events.insert on the laia accou
   assert.equal(captured.requestBody.summary, 'New event');
   assert.equal(captured.requestBody.attendees[0].email, 'guest@example.com');
   assert.equal(result.id, 'created-event-1');
+});
+
+test('calendar create event refuses an overlapping timed event unless allow_overlap is set', async () => {
+  let inserted = 0;
+  const tools = createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {
+        events: {
+          async list() {
+            return {
+              data: {
+                items: [
+                  {
+                    id: 'busy-1',
+                    summary: 'Catamarán Okolo — trabajos',
+                    start: { dateTime: '2026-12-22T10:30:00-01:00' },
+                    end: { dateTime: '2026-12-22T18:00:00-01:00' },
+                  },
+                ],
+              },
+            };
+          },
+          async insert() {
+            inserted += 1;
+            return { data: { id: 'created-event', summary: 'Cita', start: { dateTime: '2026-12-22T13:00:00-01:00' }, end: { dateTime: '2026-12-22T14:00:00-01:00' } } };
+          },
+        },
+      },
+    },
+    personal: { gmail: {}, calendar: {} },
+  });
+
+  const conflict = await tools.calendarCreateEvent({
+    calendarId: 'primary',
+    summary: 'Cita con cliente',
+    start: { dateTime: '2026-12-22T13:00:00-01:00' },
+    end: { dateTime: '2026-12-22T14:00:00-01:00' },
+    account: 'laia',
+  });
+  assert.equal(conflict.status, 'conflict');
+  assert.equal(conflict.created, false);
+  assert.equal(conflict.conflicts.length, 1);
+  assert.equal(conflict.conflicts[0].id, 'busy-1');
+  assert.equal(inserted, 0);
+
+  const forced = await tools.calendarCreateEvent({
+    calendarId: 'primary',
+    summary: 'Cita con cliente',
+    start: { dateTime: '2026-12-22T13:00:00-01:00' },
+    end: { dateTime: '2026-12-22T14:00:00-01:00' },
+    allowOverlap: true,
+    account: 'laia',
+  });
+  assert.equal(forced.id, 'created-event');
+  assert.equal(inserted, 1);
+});
+
+test('calendar create event skips the overlap check for all-day events', async () => {
+  let listCalls = 0;
+  const tools = createReadTools({
+    laia: {
+      gmail: {},
+      calendar: {
+        events: {
+          async list() { listCalls += 1; return { data: { items: [] } }; },
+          async insert() { return { data: { id: 'created-allday', summary: 'Festivo', start: { date: '2026-12-25' }, end: { date: '2026-12-26' } } }; },
+        },
+      },
+    },
+    personal: { gmail: {}, calendar: {} },
+  });
+
+  const created = await tools.calendarCreateEvent({
+    calendarId: 'primary',
+    summary: 'Festivo',
+    start: { date: '2026-12-25' },
+    end: { date: '2026-12-26' },
+    account: 'laia',
+  });
+  assert.equal(created.id, 'created-allday');
+  assert.equal(listCalls, 0);
 });
 
 test('calendar update and delete forward to calendar.events.patch and delete on the laia account', async () => {
@@ -479,8 +562,8 @@ test('calendar events returned by every tool are sanitized like Gmail excerpts',
   const created = await tools.calendarCreateEvent({
     calendarId: 'primary',
     summary: 'Bootstrap',
-    start: { dateTime: '2026-02-01T10:00:00Z', timeZone: 'UTC' },
-    end: { dateTime: '2026-02-01T11:00:00Z', timeZone: 'UTC' },
+    start: { dateTime: '2026-02-01T12:00:00Z', timeZone: 'UTC' },
+    end: { dateTime: '2026-02-01T13:00:00Z', timeZone: 'UTC' },
     account: 'laia',
   });
   assert.match(created.summary, /\[redacted-url\]/);

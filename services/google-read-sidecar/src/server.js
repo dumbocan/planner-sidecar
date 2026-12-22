@@ -93,7 +93,7 @@ function createMcpServer() {
     try { return result(await (await getTools()).calendarListEvents(input)); } catch (error) { return failure(error); }
   });
   server.registerTool('calendar_create_event', {
-    description: 'Create a Calendar event. Write operations are restricted to the laia account; the runtime rejects other accounts even if the schema is bypassed.',
+    description: 'Create a Calendar event on the laia account. Timed events are checked against existing timed events in the same calendar: if the new event overlaps one, creation is refused and returns {status:"conflict", created:false, conflicts:[{id,summary,start,end}]} unless allow_overlap:true is passed. Tell the user which event it overlaps and ask before retrying with allow_overlap:true. All-day events are not overlap-checked.',
     inputSchema: z.object({
       calendarId: z.string().min(1).max(320),
       summary: z.string().min(1).max(1024),
@@ -102,6 +102,7 @@ function createMcpServer() {
       end: z.object({ dateTime: z.string().regex(/^\d{4}-\d{2}-\d{2}T/).optional(), date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), timeZone: z.string().min(1).max(128).optional() }).passthrough(),
       timeZone: z.string().min(1).max(128).optional(),
       attendees: z.array(z.union([z.string().email(), z.object({ email: z.string().email() })])).max(100).optional(),
+      allow_overlap: z.boolean().optional(),
       account: writeAccountField,
     }),
   }, async (input) => {
