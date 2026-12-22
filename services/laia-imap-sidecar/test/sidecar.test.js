@@ -272,6 +272,25 @@ test("mail_read_new_messages pages untriaged mail and ack advances the marker", 
 	assert.equal(third.remaining, 0);
 });
 
+test("bootstrap seeds cursor 0 for empty mailboxes instead of an invalid 1:0 search", async () => {
+	const calls = [];
+	const state = {
+		getCursor: () => null,
+		hasMessageId: () => false,
+		claimMessage() { throw new Error("no message expected in empty mailbox"); },
+		recordAnomaly() {},
+		setCursor(mailbox, uidvalidity, uid) { calls.push(["cursor", mailbox, uidvalidity, uid]); },
+	};
+	const client = {
+		mailbox: { uidValidity: 4, uidNext: 1 },
+		async getMailboxLock() { return { release() {} }; },
+		async search() { calls.push(["search"]); throw new Error("search should not run on an empty mailbox"); },
+		async fetchOne() { throw new Error("fetch should not run on an empty mailbox"); },
+	};
+	await new ImapIntake({ state }).synchronizeMailbox(client, "INBOX.Empty");
+	assert.deepEqual(calls, [["cursor", "INBOX.Empty", 4, 0]]);
+});
+
 test("bootstraps only internal dates within the cutoff and seeds the cursor at the captured UIDNEXT watermark", async () => {
 	const claimed = [];
 	const calls = [];

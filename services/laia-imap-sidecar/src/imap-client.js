@@ -792,6 +792,12 @@ export class ImapIntake {
 			) {
 				throw new Error("IMAP mailbox UIDNEXT is invalid during bootstrap");
 			}
+			// An empty mailbox has UIDNEXT 1; searching "1:0" is invalid, so seed
+			// the cursor at 0 and wait for future arrivals.
+			if (isBootstrap && bootstrapHighWatermark < 1) {
+				this.state.setCursor(mailbox, uidvalidity, 0);
+				return;
+			}
 			const cutoff = isBootstrap
 				? new Date(
 						this.clock().getTime() - this.bootstrapDays * 24 * 60 * 60 * 1000,
