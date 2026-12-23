@@ -344,7 +344,7 @@ test('calendar create event forwards to calendar.events.insert on the laia accou
   assert.equal(result.id, 'created-event-1');
 });
 
-test('calendar create event refuses an overlapping timed event unless allow_overlap is set', async () => {
+test('calendar create event creates the event and returns overlaps as a warning', async () => {
   let inserted = 0;
   const tools = createReadTools({
     laia: {
@@ -375,29 +375,17 @@ test('calendar create event refuses an overlapping timed event unless allow_over
     personal: { gmail: {}, calendar: {} },
   });
 
-  const conflict = await tools.calendarCreateEvent({
+  const created = await tools.calendarCreateEvent({
     calendarId: 'primary',
     summary: 'Cita con cliente',
     start: { dateTime: '2026-12-22T13:00:00-01:00' },
     end: { dateTime: '2026-12-22T14:00:00-01:00' },
     account: 'laia',
   });
-  assert.equal(conflict.status, 'conflict');
-  assert.equal(conflict.created, false);
-  assert.equal(conflict.conflicts.length, 1);
-  assert.equal(conflict.conflicts[0].id, 'busy-1');
-  assert.equal(inserted, 0);
-
-  const forced = await tools.calendarCreateEvent({
-    calendarId: 'primary',
-    summary: 'Cita con cliente',
-    start: { dateTime: '2026-12-22T13:00:00-01:00' },
-    end: { dateTime: '2026-12-22T14:00:00-01:00' },
-    allowOverlap: true,
-    account: 'laia',
-  });
-  assert.equal(forced.id, 'created-event');
   assert.equal(inserted, 1);
+  assert.equal(created.id, 'created-event');
+  assert.equal(created.overlaps.length, 1);
+  assert.equal(created.overlaps[0].id, 'busy-1');
 });
 
 test('calendar create event skips the overlap check for all-day events', async () => {

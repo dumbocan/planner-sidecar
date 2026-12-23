@@ -631,7 +631,7 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
       };
     },
 
-    async calendarCreateEvent({ calendarId, summary, description, start, end, timeZone, attendees, allowOverlap, account }) {
+    async calendarCreateEvent({ calendarId, summary, description, start, end, timeZone, attendees, account }) {
       if (account !== WRITE_ACCOUNT) {
         throw new Error('write operations require the laia account');
       }
@@ -649,11 +649,12 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
         throw new Error('timeZone must be a string of 1 to 128 characters');
       }
       const normalizedAttendees = validateAttendees(attendees);
-      // Timed events are checked against the day's existing events in code so
-      // the assistant never silently overlaps a confirmed appointment.
+      // Timed events are checked against existing events in code; overlaps are
+      // returned as a warning, never as a refusal.
       const startMs = typeof start.dateTime === 'string' ? dateTimeToUtcMs(start.dateTime, timeZone ?? start.timeZone) : NaN;
       const endMs = typeof end.dateTime === 'string' ? dateTimeToUtcMs(end.dateTime, timeZone ?? end.timeZone) : NaN;
-      if (allowOverlap !== true && Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      let overlaps = [];
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
         const listing = await calendar.events.list({
           calendarId,
           timeMin: new Date(startMs).toISOString(),
@@ -662,7 +663,7 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
           showDeleted: false,
           maxResults: 50,
         });
-        const conflicts = (Array.isArray(listing?.data?.items) ? listing.data.items : [])
+        overlaps = (Array.isArray(listing?.data?.items) ? listing.data.items : [])
           .filter((event) => event?.status !== 'cancelled')
           .map((event) => {
             const interval = timedInterval(event);
@@ -675,9 +676,6 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
             };
           })
           .filter(Boolean);
-        if (conflicts.length > 0) {
-          return { status: 'conflict', created: false, conflicts };
-        }
       }
       const requestBody = {
         summary,
@@ -688,7 +686,8 @@ export function createReadTools(accounts, { pdfToolClient } = {}) {
         ...(normalizedAttendees ? { attendees: normalizedAttendees } : {}),
       };
       const response = await calendar.events.insert({ calendarId, requestBody });
-      return normalizeEvent(response.data);
+      const createdEvent = normalizeEvent(response.data);
+      return overlaps.length > 0 ? { ...createdEvent, overlaps } : createdEvent;
     },
 
     async calendarUpdateEvent({ calendarId, eventId, summary, description, start, end, timeZone, attendees, account }) {
